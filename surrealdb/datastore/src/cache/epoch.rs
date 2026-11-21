@@ -112,6 +112,8 @@ enum Key {
 	Param(u64, NamespaceId, DatabaseId, String),
 	ObjectVersion(u64, NamespaceId, DatabaseId, CatalogObjectKind, String, String),
 	FunctionMemo(u64, NamespaceId, DatabaseId, u64, String),
+	// LYNX PATCH (t_f293ff7b1907): a value derived from a database's catalog alone.
+	Derived(u64, NamespaceId, DatabaseId, &'static str),
 }
 
 /// A borrowed [`Key`].
@@ -146,6 +148,10 @@ pub(crate) enum Lookup<'a> {
 	/// A pure function-call-graph memo (mutability or effect summary) keyed by
 	/// `(epoch, ns, db, tag, name)`.
 	FunctionMemo(u64, NamespaceId, DatabaseId, u64, &'a str),
+	// LYNX PATCH (t_f293ff7b1907):
+	/// A value a caller derives from the catalog of a database alone, under the name the caller
+	/// keeps it by ([`crate::tx::Transaction::keep_derived`]).
+	Derived(u64, NamespaceId, DatabaseId, &'static str),
 }
 
 impl Key {
@@ -170,7 +176,8 @@ impl Key {
 			| Self::FunctionSnapshot(e, ..)
 			| Self::Param(e, ..)
 			| Self::ObjectVersion(e, ..)
-			| Self::FunctionMemo(e, ..) => *e,
+			| Self::FunctionMemo(e, ..)
+			| Self::Derived(e, ..) => *e,
 		}
 	}
 }
@@ -197,7 +204,8 @@ impl Lookup<'_> {
 			| Self::FunctionSnapshot(e, ..)
 			| Self::Param(e, ..)
 			| Self::ObjectVersion(e, ..)
-			| Self::FunctionMemo(e, ..) => *e,
+			| Self::FunctionMemo(e, ..)
+			| Self::Derived(e, ..) => *e,
 		}
 	}
 }
@@ -319,6 +327,13 @@ impl Equivalent<Key> for Lookup<'_> {
 							&& *sub == ksub
 				)
 			}
+			Self::Derived(e, ns, db, slot) => {
+				matches!(
+					key,
+					Key::Derived(ke, kns, kdb, kslot)
+						if e == ke && ns == kns && db == kdb && slot == kslot
+				)
+			}
 			Self::FunctionMemo(e, ns, db, tag, fc) => {
 				matches!(
 					key,
@@ -362,6 +377,8 @@ impl From<Lookup<'_>> for Key {
 			Lookup::FunctionMemo(e, ns, db, tag, fc) => {
 				Key::FunctionMemo(e, ns, db, tag, fc.to_owned())
 			}
+			// LYNX PATCH (t_f293ff7b1907):
+			Lookup::Derived(e, ns, db, slot) => Key::Derived(e, ns, db, slot),
 		}
 	}
 }
