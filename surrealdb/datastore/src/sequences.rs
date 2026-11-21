@@ -1991,6 +1991,16 @@ impl Sequence {
 				// alters. Retrying here would spin until the query timeout, or
 				// forever where none is set.
 				Err(e) if guard.caller.is_some() => return Err(e),
+				// LYNX PATCH (t_cc7b): a shutdown-class error is not transient
+				// for this process. Once the storage engine has begun shutting
+				// down it refuses every commit, so retrying here never ends
+				// where no timeout is set (the concurrent index builder's
+				// `next_fts_doc_id`, catalog id allocation), and the spinning
+				// task pins the datastore and its engine lock. Return it, as
+				// the builder and every other caller already handle it.
+				Err(SequenceError::Other(e)) if crate::is_shutdown_error(&e) => {
+					return Err(SequenceError::Other(e));
+				}
 				Err(_) => {}
 			}
 			// exponential backoff with full jitter
