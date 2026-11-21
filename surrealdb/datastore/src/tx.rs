@@ -7645,6 +7645,41 @@ impl Transaction {
 		}
 	}
 
+	// LYNX PATCH (t_f293ff7b1907): a value a caller derives from a database's catalog alone,
+	// kept under the catalog epoch as the definitions it is derived from are.
+	/// The value kept for `slot` of the database `ns`/`db` under this transaction's catalog
+	/// epoch ([`Self::keep_derived`]); `None` where the transaction names no epoch, or where
+	/// nothing is kept.
+	pub fn derived<T: Send + Sync + 'static>(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		slot: &'static str,
+	) -> Option<Arc<T>> {
+		let (epoch, shared) = self.epoch_catalog()?;
+		shared.get::<T>(&crate::cache::epoch::Lookup::Derived(epoch, ns, db, slot))
+	}
+
+	// LYNX PATCH (t_f293ff7b1907):
+	/// Keep `value` for `slot` of the database `ns`/`db` under this transaction's catalog
+	/// epoch, for every transaction of the epoch to read ([`Self::derived`]). `value` must be
+	/// a function of that database's catalog alone (its tables, and their fields, events and
+	/// views) as this transaction read it: every transaction naming the epoch sees those in
+	/// the same state ([`Self::catalog_epoch`]), and a function or parameter definition does
+	/// not move the epoch, so nothing derived from one may be kept. The epoch is asked after
+	/// the reads, which it then covers; a transaction that changed the catalog keeps nothing.
+	pub fn keep_derived<T: Send + Sync + 'static>(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		slot: &'static str,
+		value: Arc<T>,
+	) {
+		if let Some((epoch, shared)) = self.epoch_catalog() {
+			shared.insert(crate::cache::epoch::Lookup::Derived(epoch, ns, db, slot), value);
+		}
+	}
+
 	pub fn catalog_stamps(&self) -> u64 {
 		self.catalog_stamps.load(std::sync::atomic::Ordering::Acquire)
 	}

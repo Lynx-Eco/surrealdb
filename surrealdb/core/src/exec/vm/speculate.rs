@@ -589,8 +589,20 @@ async fn reached(
 		}
 		if reach.every_table && !every_table {
 			every_table = true;
-			let all = txn.all_tb(ns, db, None).await.ok()?;
-			reach.written.extend(all.iter().map(|tb| tb.name.clone()));
+			// LYNX PATCH (t_f293ff7b1907): the tables' own clauses, and the `REFERENCE` actions
+			// their deletes run, walked once per catalog epoch rather than once per statement;
+			// the functions they call are followed here.
+			let walked = every_table_reach(&txn, ns, db, reach.closures_from_outside).await?;
+			if walked.schema {
+				return None;
+			}
+			reach.calls.extend(walked.calls.iter().cloned());
+			reach.deletes |= walked.deletes;
+			if walked.references && !references {
+				references = true;
+				txn.note_references_read(ns, db, None);
+			}
+			tables.extend(walked.tables.iter().cloned());
 			continue;
 		}
 		if reach.deletes && !references {
@@ -656,6 +668,129 @@ async fn reached(
 		reach.written.extend(views.iter().map(|view| view.name.clone()));
 	}
 	None
+}
+
+// LYNX PATCH (t_f293ff7b1907): upstream walked every table's events, fields and views, and
+// read the `REFERENCE` fields of every table, for each statement whose write target is evaluated
+// (`type::record(..)`, a variable) or that the planner does not lower (`IF`, `LET`, `FOR`):
+// ~2 ms of each such statement's planning on a 278-table catalog.
+/// What the stored clauses of every table of a database reach, as [`reached`] follows them for a
+/// write whose table may be any: the events (other than asynchronous ones), field clauses and
+/// views of each table the database defines and of each table those write, and, where one of them
+/// deletes, the actions of the `REFERENCE` fields of every table. The functions they call are
+/// named, not followed: a function definition does not move the catalog epoch, so each statement
+/// reads its body again.
+struct EveryTableReach {
+	/// A schema statement, or a clause that cannot be inspected, was reached.
+	schema: bool,
+	/// The user-defined functions the clauses call, without the `fn::` prefix.
+	calls: std::collections::BTreeSet<String>,
+	/// Whether a clause deletes.
+	deletes: bool,
+	/// Whether the `REFERENCE` fields were read, and their actions walked.
+	references: bool,
+	/// The tables walked.
+	tables: std::collections::BTreeSet<surrealdb_strand::TableName>,
+}
+
+/// [`EveryTableReach`] for the database `ns`/`db` as `txn` reads it, with closures from outside the
+/// block or not, kept under the transaction's catalog epoch, which every change of a table, field,
+/// event or view moves ([`crate::kvs::Transaction::keep_derived`]); `None` where a catalog read
+/// fails. The listing is read either way, so a compilation that records its catalog reads depends
+/// on every table, as the walk does; a caller that takes the reference actions from it notes the
+/// read of the `REFERENCE` fields itself.
+async fn every_table_reach(
+	txn: &crate::kvs::Transaction,
+	ns: crate::catalog::NamespaceId,
+	db: crate::catalog::DatabaseId,
+	closures_from_outside: bool,
+) -> Option<std::sync::Arc<EveryTableReach>> {
+	use crate::catalog::providers::TableProvider;
+	let slot = match closures_from_outside {
+		true => "lynx.reach.every_table.closures_from_outside",
+		false => "lynx.reach.every_table",
+	};
+	let all = txn.all_tb(ns, db, None).await.ok()?;
+	if let Some(kept) = txn.derived::<EveryTableReach>(ns, db, slot) {
+		return Some(kept);
+	}
+	let mut reach = Reach {
+		closures_from_outside,
+		..Reach::default()
+	};
+	reach.written.extend(all.iter().map(|tb| tb.name.clone()));
+	let (mut tables, mut references) = (std::collections::BTreeSet::new(), false);
+	// [`reached`]'s walk of the tables and the reference actions, without its functions.
+	while !reach.schema {
+		if reach.deletes && !references {
+			references = true;
+			let referencing = txn.reference_fields(ns, db, None).await.ok()?;
+			for (tb, fields) in referencing.tables.iter() {
+				for field in fields.iter() {
+					use crate::expr::reference::{Reference, ReferenceDeleteStrategy};
+					match &field.reference {
+						// A custom action runs its expression.
+						Some(Reference {
+							on_delete: ReferenceDeleteStrategy::Custom(then),
+							..
+						}) => reach.expr(then),
+						// A cascade deletes the referencing record and an
+						// unset updates it: either is a write of its table.
+						Some(Reference {
+							on_delete:
+								ReferenceDeleteStrategy::Cascade | ReferenceDeleteStrategy::Unset,
+							..
+						}) => {
+							reach.written.insert(tb.clone());
+						}
+						_ => {}
+					}
+				}
+			}
+			continue;
+		}
+		let Some(table) = reach.written.pop_first() else {
+			break;
+		};
+		if !tables.insert(table.clone()) {
+			continue;
+		}
+		let events = txn.all_tb_events(ns, db, &table, None).await.ok()?;
+		let fields = txn.all_tb_fields(ns, db, &table, None).await.ok()?;
+		let views = txn.all_tb_views(ns, db, &table, None).await.ok()?;
+		// An asynchronous event runs in a transaction of its own, after this
+		// one commits.
+		for event in events.iter().filter(|event| !event.is_async()) {
+			reach.expr(&event.when);
+			event.then.iter().for_each(|then| reach.expr(then));
+		}
+		for field in fields.iter() {
+			// A materialized list is written onto the referenced table, and its condition is
+			// judged on this table's record.
+			if let Some(materialize) =
+				field.reference.as_ref().and_then(|reference| reference.materialize.as_ref())
+			{
+				reach.written.insert(materialize.table.clone());
+				materialize.filter.iter().for_each(|clause| reach.expr(clause));
+			}
+			field.value.iter().chain(&field.assert).for_each(|clause| reach.expr(clause));
+			if let crate::catalog::DefineDefault::Always(clause)
+			| crate::catalog::DefineDefault::Set(clause) = &field.default
+			{
+				reach.expr(clause);
+			}
+		}
+		reach.written.extend(views.iter().map(|view| view.name.clone()));
+	}
+	let walked = std::sync::Arc::new(EveryTableReach {
+		schema: reach.schema,
+		calls: reach.calls,
+		deletes: reach.deletes,
+		references,
+		tables,
+	});
+	txn.keep_derived(ns, db, slot, std::sync::Arc::clone(&walked));
+	Some(walked)
 }
 
 /// Whether a parameter `ops` read and the block does not bind — one of

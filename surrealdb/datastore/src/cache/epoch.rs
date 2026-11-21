@@ -105,6 +105,8 @@ enum Key {
 	IndexShapes(u64, u64, NamespaceId, DatabaseId, TableName, IndexId),
 	CatalogState(u64, NamespaceId, DatabaseId),
 	ReferenceTargets(u64, NamespaceId, DatabaseId),
+	// LYNX PATCH (t_f293ff7b1907): a value derived from a database's catalog alone.
+	Derived(u64, NamespaceId, DatabaseId, &'static str),
 }
 
 /// A borrowed [`Key`].
@@ -128,6 +130,10 @@ pub(crate) enum Lookup<'a> {
 	CatalogState(u64, NamespaceId, DatabaseId),
 	/// Which tables the `REFERENCE` fields of a database can target.
 	ReferenceTargets(u64, NamespaceId, DatabaseId),
+	// LYNX PATCH (t_f293ff7b1907):
+	/// A value a caller derives from the catalog of a database alone, under the name the caller
+	/// keeps it by ([`crate::tx::Transaction::keep_derived`]).
+	Derived(u64, NamespaceId, DatabaseId, &'static str),
 }
 
 impl Equivalent<Key> for Lookup<'_> {
@@ -163,6 +169,10 @@ impl Equivalent<Key> for Lookup<'_> {
 				Self::IndexShapes(e, b, ns, db, tb, ix),
 				Key::IndexShapes(ke, kb, kns, kdb, ktb, kix),
 			) => e == ke && b == kb && ns == kns && db == kdb && *tb == ktb && ix == kix,
+			// LYNX PATCH (t_f293ff7b1907):
+			(Self::Derived(e, ns, db, slot), Key::Derived(ke, kns, kdb, kslot)) => {
+				e == ke && ns == kns && db == kdb && slot == kslot
+			}
 			_ => false,
 		}
 	}
@@ -189,6 +199,8 @@ impl From<Lookup<'_>> for Key {
 			}
 			Lookup::CatalogState(e, ns, db) => Key::CatalogState(e, ns, db),
 			Lookup::ReferenceTargets(e, ns, db) => Key::ReferenceTargets(e, ns, db),
+			// LYNX PATCH (t_f293ff7b1907):
+			Lookup::Derived(e, ns, db, slot) => Key::Derived(e, ns, db, slot),
 		}
 	}
 }
