@@ -38,6 +38,8 @@ use surrealdb_rpc::capabilities::Capabilities;
 use surrealdb_types::{Error, Notification};
 
 mod engine;
+// LYNX PATCH (t_4d87d8136c6f): requests run on the datastore's runtime.
+mod runtime;
 mod session;
 
 /// The datastore's background maintenance tasks.
@@ -47,7 +49,8 @@ mod session;
 #[doc(inline)]
 pub use surrealdb_core::kvs::tasks;
 
-pub use crate::engine::LocalEngine;
+// LYNX PATCH (t_4d87d8136c6f): the served engine is the runtime-bound wrapper.
+pub use crate::runtime::LocalEngine;
 use crate::session::SessionRegistry;
 
 /// The root credentials to initialise the datastore with on first start.
@@ -297,11 +300,12 @@ fn serve(
 		stopped_tx.send(outcome).await.ok();
 	});
 
-	Arc::new(LocalEngine {
+	// LYNX PATCH (t_4d87d8136c6f): bound to the runtime the tasks above run on.
+	Arc::new(LocalEngine::new(crate::engine::InlineEngine {
 		kvs,
 		sessions,
 		stopped,
-	})
+	}))
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

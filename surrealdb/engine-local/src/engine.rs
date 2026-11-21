@@ -37,12 +37,15 @@ use uuid::Uuid;
 use crate::session::{self, SessionRegistry, SessionState};
 use crate::std_error_to_types_error;
 
+/// LYNX PATCH (t_4d87d8136c6f): upstream's `LocalEngine`, renamed; the SDK is
+/// served the runtime-bound wrapper in `runtime.rs`, which runs these methods.
+///
 /// A datastore this process owns, served through the SDK's engine interface.
 ///
 /// Values cross this boundary as themselves: the SDK asked for a query result,
 /// and the datastore produced one, so there is no wire format in between and
 /// nothing to encode a result into purely for the SDK to take it apart again.
-pub struct LocalEngine {
+pub(crate) struct InlineEngine {
 	pub(crate) kvs: Arc<Datastore>,
 	pub(crate) sessions: Arc<SessionRegistry>,
 	/// Answers once, with how shutting the datastore down went, after the
@@ -50,13 +53,13 @@ pub struct LocalEngine {
 	pub(crate) stopped: Receiver<Result<(), Error>>,
 }
 
-impl std::fmt::Debug for LocalEngine {
+impl std::fmt::Debug for InlineEngine {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.debug_struct("LocalEngine").finish_non_exhaustive()
+		f.debug_struct("InlineEngine").finish_non_exhaustive()
 	}
 }
 
-impl LocalEngine {
+impl InlineEngine {
 	/// The state the request's session owns, once that session is registered.
 	async fn state(&self, ctx: EngineContext) -> Result<Arc<SessionState>, Error> {
 		session::resolve(&self.sessions, ctx.session).await
@@ -346,7 +349,7 @@ impl Drop for AbandonOnCancel<'_> {
 	}
 }
 
-impl SurrealEngine for LocalEngine {
+impl SurrealEngine for InlineEngine {
 	fn query(
 		&self,
 		ctx: EngineContext,
@@ -901,7 +904,8 @@ mod live_query_tests {
 	/// An engine over a fresh in-memory datastore, holding the datastore's own
 	/// notification channel rather than letting the engine's pump drain it.
 	struct Harness {
-		engine: Arc<LocalEngine>,
+		// LYNX PATCH (t_4d87d8136c6f): the type `from_datastore` returns.
+		engine: Arc<crate::LocalEngine>,
 		ctx: EngineContext,
 		notifications: Receiver<Notification>,
 		/// The engine shuts the datastore down when this closes, so the test
