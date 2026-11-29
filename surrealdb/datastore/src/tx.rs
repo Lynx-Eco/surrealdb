@@ -1051,6 +1051,13 @@ pub struct Transaction {
 	/// release the registration on rollback-scoped engines.
 	/// A synchronous mutex: never held across an await.
 	graph_doc_ids_settled: parking_lot::Mutex<HashMap<(NamespaceId, DatabaseId, TableName), bool>>,
+	// LYNX PATCH (sync-plan D3): this transaction's reservation in the set of
+	// change-feed commits under way ([`crate::changefeed_inflight`]), taken by
+	// [`Self::store_changes`] before it mints the commit's stamp and dropped
+	// once the storage commit has returned, on a cancel, or with the
+	// transaction. A synchronous mutex: never held across an await.
+	changefeed_reservation:
+		parking_lot::Mutex<Option<crate::changefeed_inflight::ChangefeedReservation>>,
 }
 
 /// A storage savepoint rollback in progress. Dropped before it is done — its
@@ -2445,6 +2452,8 @@ impl Transaction {
 			external_effect: AtomicBool::new(false),
 			defers_build_waits: false,
 			graph_doc_ids_settled: parking_lot::Mutex::new(HashMap::new()),
+			// LYNX PATCH (sync-plan D3): no reservation until `store_changes`.
+			changefeed_reservation: parking_lot::Mutex::new(None),
 		}
 	}
 
@@ -3037,6 +3046,10 @@ impl Transaction {
 		// for a cancel the driver itself failed to perform, which leaves the
 		// transaction's durability unknown rather than known-discarded.
 		let result = self.tr.cancel().await;
+		// LYNX PATCH (sync-plan D3): a cancelled transaction's change-feed
+		// entries never become visible, so its reservation (taken when a commit
+		// that falls back here had stored them) leaves the in-flight set.
+		drop(self.changefeed_reservation.lock().take());
 		self.end_live_write();
 		let cleanup_result = self.run_rollback_actions().await;
 		let release_result = self.release_index_build_reservations().await;
@@ -3260,6 +3273,8 @@ impl Transaction {
 	/// [`Self::commit_bare`].
 	pub async fn cancel_bare(&self) -> Result<()> {
 		let cancelled = self.tr.cancel().await;
+		// LYNX PATCH (sync-plan D3): as in `cancel_body`.
+		drop(self.changefeed_reservation.lock().take());
 		self.end_live_write();
 		Ok(cancelled?)
 	}
@@ -3361,6 +3376,20 @@ impl Transaction {
 		};
 		let committed = self.commit_store_bounded().await;
 		drop(committing);
+		// LYNX PATCH (sync-plan D3): the storage commit has returned, so its
+		// change-feed entries are visible or never will be: the reservation
+		// leaves the in-flight set. A commit abandoned before its outcome was
+		// known may still land, so its reservation stays for as long as the
+		// datastore holds such a commit counted (`hold_abandoned_commit`).
+		let reservation = self.changefeed_reservation.lock().take();
+		if reservation.is_some() && matches!(committed, Err(KvsError::CommitOutcomeUnknown(_))) {
+			common::rt::spawn_detached(async move {
+				sleep(crate::triggers::ABANDONED_COMMIT_SETTLE).await;
+				drop(reservation);
+			});
+		} else {
+			drop(reservation);
+		}
 		#[cfg(any(test, feature = "test-hooks"))]
 		let committed = match committed {
 			Ok(()) if !self.rollback_actions.lock().is_empty() => {
@@ -10827,6 +10856,8 @@ impl Transaction {
 			external_effect: AtomicBool::new(false),
 			defers_build_waits: false,
 			graph_doc_ids_settled: parking_lot::Mutex::new(HashMap::new()),
+			// LYNX PATCH (sync-plan D3): a speculation's view never commits.
+			changefeed_reservation: parking_lot::Mutex::new(None),
 		};
 		Some(Speculation {
 			base: Arc::clone(self),
@@ -12601,6 +12632,16 @@ impl Transaction {
 		if cf_changes.is_empty() && lqe_changes.is_empty() {
 			return Ok(());
 		}
+		// LYNX PATCH (sync-plan D3): reserve a stamp from the same oracle in the
+		// set of change-feed commits under way BEFORE minting this commit's
+		// stamp, so the reservation is below the stamp and in the set from
+		// before the stamp exists until the storage commit has returned
+		// ([`crate::changefeed_inflight`]). The commit path drops it once the
+		// storage commit returned; a failure from here on falls into `cancel`,
+		// which drops it; the field drops it with the transaction.
+		let reservation = self.timestamp().await?.as_versionstamp();
+		*self.changefeed_reservation.lock() =
+			Some(crate::changefeed_inflight::ChangefeedReservation::take(reservation));
 		// Both keyspaces share this commit's versionstamp.
 		let buf = &mut [0u8; _];
 		let ts = self.timestamp().await?.encode(buf);

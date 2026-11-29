@@ -53,6 +53,8 @@ pub(crate) mod obs {
 pub mod absence;
 pub mod cache;
 pub mod catalog_reads;
+// LYNX PATCH (sync-plan D3): the change-feed stamps of commits under way.
+pub mod changefeed_inflight;
 pub mod clock;
 pub mod close;
 pub mod config;
