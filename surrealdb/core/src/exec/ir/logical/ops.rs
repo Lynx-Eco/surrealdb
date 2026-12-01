@@ -1323,13 +1323,14 @@ pub(crate) struct EventShape {
 	/// The `WHEN` clause.
 	pub(crate) when: EventClause,
 	/// The `THEN` clauses. An `ASYNC` event's run in the drain, from the stored definition, and
-	/// are not clauses of the program: it states none.
+	/// are not clauses of the program: it states none. Nor does an event whose `WHEN` is never
+	/// truthy for the action (LYNX PATCH t_39b4c0daf8c7), as no record runs them.
 	pub(crate) then: Box<[EventClause]>,
 	/// Whether the `WHEN` clause is never truthy for the action the op is for
 	/// ([`when_never_fires`](super::stages::when_never_fires)), so that no record fires the event.
 	/// Stated only by the physical write-prune pass: `false` before the physical phase. A
-	/// dormant event's clauses stay regions of the op, whole, and its definition stays in
-	/// [`EventsAttrs::defs`].
+	/// dormant event's `WHEN` stays a region of the op, and its definition stays in
+	/// [`EventsAttrs::defs`]; it states no `THEN` clause (LYNX PATCH t_39b4c0daf8c7).
 	pub(crate) dormant: bool,
 }
 
@@ -1375,9 +1376,11 @@ impl EventsAttrs {
 		if self.events.len() != self.defs.definitions().len() {
 			return Some("the events state a shape for a definition other than each of theirs");
 		}
+		// LYNX PATCH (t_39b4c0daf8c7): an event whose `WHEN` is never truthy for the action states
+		// no `THEN` clause either ([`super::stages::never_fires`]).
 		let agree = self.defs.iter().zip(self.events.iter()).all(|(def, shape)| {
 			shape.then.len()
-				== if def.is_async() {
+				== if def.is_async() || super::stages::never_fires(def, self.action) {
 					0
 				} else {
 					def.then.len()

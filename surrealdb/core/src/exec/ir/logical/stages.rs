@@ -753,14 +753,78 @@ pub(crate) fn write_body(
 /// applied by the function the VM's comparison and negation instructions apply, an operator that
 /// fails decides nothing, and `AND` and `OR` answer the operand that decides them without
 /// evaluating the other, as the VM's short circuit does.
+///
+/// LYNX PATCH (t_39b4c0daf8c7): the operand an `AND` or an `OR` does not reach may also read any
+/// other parameter ([`admitted_unreached`]), as `$event = 'DELETE' AND $sync_delete != true` does:
+/// no parameter is read where the evaluation does not reach. A call, a subquery, a block, a
+/// closure or a field read stays outside the form there too.
 pub(crate) fn when_never_fires(when: &LogicalExpr, action: Action) -> bool {
 	let event = Value::from(match action {
 		Action::Create => "CREATE",
 		Action::Update => "UPDATE",
 		Action::Delete => "DELETE",
 	});
-	admitted(when)
+	admitted_when(when, &event)
 		&& matches!(when_value(when, &event), Some(Value::Bool(false) | Value::None | Value::Null))
+}
+
+/// LYNX PATCH (t_39b4c0daf8c7): whether `expr` is of the form [`when_never_fires`] admits when
+/// `$event` is `event`: an `AND` or an `OR` whose first operand decides it holds a second operand
+/// of the form [`admitted_unreached`] states, and every other node is [`admitted`].
+fn admitted_when(expr: &LogicalExpr, event: &Value) -> bool {
+	let LogicalExpr::Binary {
+		left,
+		op: op @ (BinaryOperator::And | BinaryOperator::Or),
+		right,
+	} = expr
+	else {
+		return admitted(expr);
+	};
+	if !admitted_when(left, event) {
+		return false;
+	}
+	let decided = when_value(left, event)
+		.is_some_and(|left| left.is_truthy() == matches!(op, BinaryOperator::Or));
+	match decided {
+		true => admitted_unreached(right),
+		false => admitted_when(right, event),
+	}
+}
+
+/// LYNX PATCH (t_39b4c0daf8c7): the form an operand the evaluation does not reach may take: the
+/// form [`admitted`] states, with any parameter in place of `$event` alone.
+fn admitted_unreached(expr: &LogicalExpr) -> bool {
+	if let LogicalExpr::Param(_) = expr {
+		return true;
+	}
+	if let LogicalExpr::Prefix {
+		op: PrefixOperator::Not,
+		expr,
+	} = expr
+	{
+		return admitted_unreached(expr);
+	}
+	if let LogicalExpr::Binary {
+		left,
+		op,
+		right,
+	} = expr
+	{
+		return matches!(
+			op,
+			BinaryOperator::And
+				| BinaryOperator::Or
+				| BinaryOperator::Equal
+				| BinaryOperator::ExactEqual
+				| BinaryOperator::NotEqual
+				| BinaryOperator::Inside
+				| BinaryOperator::NotInside
+				| BinaryOperator::Contain
+				| BinaryOperator::NotContain
+		) && admitted_unreached(left)
+			&& admitted_unreached(right);
+	}
+	admitted(expr)
 }
 
 /// Whether every node of `expr` is of the form [`when_never_fires`] admits, including the operand
@@ -2534,9 +2598,10 @@ pub(crate) struct TableEvents {
 /// Each event hosts its `WHEN` clause, then each of its `THEN` clauses. An `ASYNC` event states
 /// none of them: its clauses run later, in the drain, from the stored definition. A clause runs
 /// with permissions off, writes allowed, and under the event's `AUTH LIMIT`. It is evaluated over
-/// the image the event is about. The depth a clause spends, and whether its body holds a statement,
-/// a closure or a call of a user-defined function, come from the stored clause, as the events' run
-/// reads them. A clause with no logical form, a clause that holds a write no operator runs, and an
+/// the image the event is about. An event whose `WHEN` clause is never truthy for `action`
+/// ([`never_fires`]) states its `WHEN` alone (LYNX PATCH t_39b4c0daf8c7). The depth a clause
+/// spends, and whether its body holds a statement, a closure or a call of a user-defined function,
+/// come from the stored clause, as the events' run reads them. A clause with no logical form, a clause that holds a write no operator runs, and an
 /// `AUTH LIMIT` that does not convert state no region and mark the op [`EventsAttrs::unlowerable`].
 pub(crate) fn events_over(
 	events: &std::sync::Arc<[EventDefinition]>,
@@ -2584,7 +2649,11 @@ pub(crate) fn events_over(
 			return refused(defs);
 		};
 		let mut then = Vec::new();
-		if !event.is_async() {
+		// LYNX PATCH (t_39b4c0daf8c7): an event whose `WHEN` is never truthy for `action` states
+		// no `THEN` clause, as an `ASYNC` event states none: no record runs one, and planning
+		// them (with the events of every table they write) cost each write to the table more
+		// than the write itself.
+		if !event.is_async() && !never_fires(event, action) {
 			for (source, body) in event.then.iter().zip(event.then_logical()) {
 				let Some(shape) = clause(source, body) else {
 					return refused(defs);
@@ -2607,6 +2676,13 @@ pub(crate) fn events_over(
 		},
 		regions,
 	}
+}
+
+/// LYNX PATCH (t_39b4c0daf8c7): whether the `WHEN` clause of `event` is never truthy for a record
+/// written by `action` ([`when_never_fires`]), read from the definition's logical form; a
+/// definition with no logical form fires.
+pub(crate) fn never_fires(event: &EventDefinition, action: Action) -> bool {
+	event.when_logical().is_ok_and(|when| when_never_fires(when, action))
 }
 
 /// The indexes `facts` states, with no region: some column or guard cannot be lowered.
@@ -3389,6 +3465,12 @@ mod tests {
 			("[]", [false, false, false]),
 			("NONE OR NULL", [true, true, true]),
 			("0 AND $event", [false, false, false]),
+			// LYNX PATCH (t_39b4c0daf8c7): an operand the short circuit does not reach may read
+			// any parameter.
+			("$event = 'DELETE' AND $sync_delete != true", [true, true, false]),
+			("$event = 'DELETE' AND !($a = 1 OR $b IN [1])", [true, true, false]),
+			("$event != 'DELETE' OR $other", [false, false, false]),
+			("$event = 'CREATE' OR $event = 'UPDATE' AND $x", [false, false, true]),
 		];
 		for (sql, expected) in cases {
 			let when = when_of(sql);
@@ -3428,6 +3510,14 @@ mod tests {
 			"false AND fn::f()",
 			"true AND fn::f()",
 			"!fn::f()",
+			// LYNX PATCH (t_39b4c0daf8c7): only a parameter is admitted where the evaluation
+			// does not reach, and a reached one is still outside the form.
+			"$event = 'DELETE' AND (SELECT * FROM t)",
+			"$event = 'DELETE' AND $after.flag",
+			"$event = 'DELETE' AND { false }",
+			"$event = 'DELETE' AND $x < 1",
+			"$x AND $event = 'DELETE'",
+			"$event = 'DELETE' OR $x",
 		] {
 			let when = when_of(sql);
 			for action in [Action::Create, Action::Update, Action::Delete] {

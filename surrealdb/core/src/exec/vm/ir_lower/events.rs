@@ -142,7 +142,8 @@ fn event_clauses(
 		}
 		// Every region is lowered above, so that a clause the lowering refuses refuses the unit
 		// whether or not the event is dormant. A dormant event runs no clause, so its pipelines
-		// are held by the program and read by no event.
+		// are held by the program and read by no event. LYNX PATCH (t_39b4c0daf8c7): a dormant
+		// event's only region is its `WHEN`; it states no `THEN` clause to lower.
 		clauses.push(match shape.dormant {
 			true => EventClauses {
 				when: None,
@@ -393,7 +394,9 @@ mod tests {
 
 	/// A dormant event holds no clause of its own: the program still holds the pipelines every
 	/// region lowers to, in the order of the regions, and the clauses of the events after it are
-	/// numbered as they are without it. The depth its `WHEN` spends is kept.
+	/// numbered as they are without it. The depth its `WHEN` spends is kept. LYNX PATCH
+	/// (t_39b4c0daf8c7): the second event's `WHEN` is never truthy, so its `WHEN` is its only
+	/// region.
 	#[test]
 	fn a_dormant_event_lowers_every_region_and_runs_no_clause() {
 		let definitions = || {
@@ -419,8 +422,8 @@ mod tests {
 		let whens: Vec<Option<u16>> = events.clauses.iter().map(|clauses| clauses.when).collect();
 		let thens: Vec<Vec<u16>> =
 			events.clauses.iter().map(|clauses| clauses.then.clone()).collect();
-		assert_eq!(whens, vec![Some(0), None, None, Some(6)]);
-		assert_eq!(thens, vec![vec![1, 2], vec![], vec![], vec![7]]);
+		assert_eq!(whens, vec![Some(0), None, None, Some(5)]);
+		assert_eq!(thens, vec![vec![1, 2], vec![], vec![], vec![6]]);
 		assert!(events.clauses[1].then_depths.is_empty());
 		assert_eq!(
 			events.clauses[1].when_depth,
@@ -432,11 +435,13 @@ mod tests {
 
 	/// A clause the lowering refuses refuses the unit whether or not its event is dormant. The
 	/// refusal is driven with a region built directly, since no SurrealQL clause reaches the
-	/// lowering's own refusal without first meeting the error of an earlier stage.
+	/// lowering's own refusal without first meeting the error of an earlier stage. LYNX PATCH
+	/// (t_39b4c0daf8c7): an event whose `WHEN` is never truthy states no `THEN` clause, so the
+	/// second event's `WHEN` is one that may fire (`$x`) and the dormancy is the test's own.
 	#[test]
 	fn a_dormant_event_still_refuses_what_its_regions_refuse() {
 		let definitions =
-			|| vec![sync("one", "true", &[]), sync("two", "false", &["(SELECT * FROM audit)"])];
+			|| vec![sync("one", "true", &[]), sync("two", "$x", &["(SELECT * FROM audit)"])];
 		let limit = || Some(surrealdb_iam::AuthLimit::new(surrealdb_iam::Level::Root, None));
 		// The `THEN` of the second event is the third region, and it makes a closure.
 		let closing = |b: &mut Builder, args: &[ValueId], at: usize| match at {
@@ -452,6 +457,32 @@ mod tests {
 			);
 			assert!(matches!(lower(&b), Err(IrError::NotYet { .. })), "dormant: {dormant}");
 		}
+	}
+
+	/// LYNX PATCH (t_39b4c0daf8c7): an event whose `WHEN` is never truthy for the action states
+	/// its `WHEN` alone, and no `THEN` clause, as an `ASYNC` event does; for an action it can fire
+	/// for, it states every `THEN` clause. The shape agrees with the definitions either way.
+	#[test]
+	fn an_event_that_never_fires_for_the_action_states_no_then_clause() {
+		let definitions: Arc<[EventDefinition]> = Arc::from(vec![
+			sync("gone", "$event = 'DELETE' AND $quiet != true", &["(CREATE log)", "(CREATE b)"]),
+			sync("always", "true", &["(CREATE c)"]),
+		]);
+		let update = events_over(&definitions, Action::Update);
+		assert!(update.attrs.events[0].then.is_empty());
+		assert_eq!(update.attrs.events[1].then.len(), 1);
+		assert_eq!(update.attrs.region_kinds().len(), 3, "two WHENs and one THEN");
+		assert_eq!(update.regions.len(), 3);
+		assert_eq!(update.attrs.fault(), None);
+		let delete = events_over(&definitions, Action::Delete);
+		assert_eq!(delete.attrs.events[0].then.len(), 2);
+		assert_eq!(delete.attrs.region_kinds().len(), 5);
+		assert_eq!(delete.attrs.fault(), None);
+		let mut stated = update.attrs;
+		stated.events[0].then = delete.attrs.events[0].then.clone();
+		assert!(stated.fault().is_some(), "a THEN stated for an event that never fires disagrees");
+		let lowered = lower(&container(definitions.to_vec(), truth)).expect("the unit lowers");
+		assert_eq!(lowered.program.host_code.len(), 3);
 	}
 
 	/// What a clause spends of the computation-depth budget is what its shape states, and the run
