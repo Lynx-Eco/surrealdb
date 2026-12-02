@@ -1548,6 +1548,63 @@ fn next_serial() -> u64 {
 	NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+// LYNX PATCH (sync-plan D3, t_566b82d4ce74): a commit abandoned while its
+// storage commit may still land keeps its change-feed reservation.
+/// Armed over a commit from its change-feed reservation to the return of its
+/// storage commit. Dropped armed, the commit was abandoned (its future dropped)
+/// and the storage may still make its entries visible, so the reservation
+/// moves to [`settle_changefeed_reservation`] instead of leaving the in-flight
+/// set with the transaction.
+struct AbandonedCommitReservation<'a> {
+	tx: &'a Transaction,
+	armed: bool,
+}
+
+impl<'a> AbandonedCommitReservation<'a> {
+	fn arm(tx: &'a Transaction) -> Self {
+		Self {
+			tx,
+			armed: true,
+		}
+	}
+
+	/// The storage commit returned: the commit path decides the reservation.
+	fn disarm(mut self) {
+		self.armed = false;
+	}
+}
+
+impl Drop for AbandonedCommitReservation<'_> {
+	fn drop(&mut self) {
+		if !self.armed {
+			return;
+		}
+		// A commit refused or failed before its storage commit cancelled the
+		// transaction, which took the reservation already.
+		if let Some(reservation) = self.tx.changefeed_reservation.lock().take() {
+			settle_changefeed_reservation(reservation);
+		}
+	}
+}
+
+// LYNX PATCH (sync-plan D3, t_566b82d4ce74).
+/// Keep `reservation` in the in-flight set for
+/// [`crate::triggers::ABANDONED_COMMIT_SETTLE`], as long as the datastore holds
+/// a commit whose outcome it does not know (`hold_abandoned_commit`): its
+/// storage commit may still make its entries visible. Outside a runtime (a
+/// process tearing down) it is dropped at once, as nothing reads the feed then.
+fn settle_changefeed_reservation(reservation: crate::changefeed_inflight::ChangefeedReservation) {
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	if tokio::runtime::Handle::try_current().is_err() {
+		drop(reservation);
+		return;
+	}
+	common::rt::spawn_detached(async move {
+		sleep(crate::triggers::ABANDONED_COMMIT_SETTLE).await;
+		drop(reservation);
+	});
+}
+
 /// A commit counted as under way by [`crate::triggers::LiveWrites`] until dropped.
 struct LiveCommit<'a> {
 	live: &'a crate::triggers::LiveWrites,
@@ -3344,6 +3401,12 @@ impl Transaction {
 			// operation that first made commit impossible.
 			return Err(e);
 		}
+		// LYNX PATCH (sync-plan D3, t_566b82d4ce74): from here until the
+		// storage commit has returned, a caller that stops waiting (a dropped
+		// commit future: a timeout, a lost select!, an aborted request task)
+		// may leave a commit the storage accepted and still makes visible. The
+		// guard keeps the reservation for the settle in that case.
+		let abandoned = AbandonedCommitReservation::arm(self);
 		// Arm the pending-state guards this transaction wrote under,
 		// holding their fences until the commit below has returned. See
 		// [`Self::arm_pending_guards`]. Boxed, and only for a transaction
@@ -3385,6 +3448,7 @@ impl Transaction {
 			}
 		};
 		let committed = self.commit_store_bounded().await;
+		abandoned.disarm();
 		drop(committing);
 		// LYNX PATCH (sync-plan D3): the storage commit has returned, so its
 		// change-feed entries are visible or never will be: the reservation
@@ -3392,13 +3456,11 @@ impl Transaction {
 		// known may still land, so its reservation stays for as long as the
 		// datastore holds such a commit counted (`hold_abandoned_commit`).
 		let reservation = self.changefeed_reservation.lock().take();
-		if reservation.is_some() && matches!(committed, Err(KvsError::CommitOutcomeUnknown(_))) {
-			common::rt::spawn_detached(async move {
-				sleep(crate::triggers::ABANDONED_COMMIT_SETTLE).await;
-				drop(reservation);
-			});
-		} else {
-			drop(reservation);
+		match reservation {
+			Some(reservation) if matches!(committed, Err(KvsError::CommitOutcomeUnknown(_))) => {
+				settle_changefeed_reservation(reservation);
+			}
+			reservation => drop(reservation),
 		}
 		#[cfg(any(test, feature = "test-hooks"))]
 		let committed = match committed {
