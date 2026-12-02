@@ -218,6 +218,11 @@ pub struct Datastore {
 	marks: Arc<CommitMarks>,
 	/// The storage memory capability published through `extension`
 	storage_memory: Arc<StorageMemoryHandle>,
+	// LYNX PATCH (t_fd9cd3f29126): the outcome of the shutdown that closed the
+	// database, `None` until one has finished: `Some(None)` closed cleanly,
+	// `Some(Some(message))` failed. Held for the length of a shutdown, so a
+	// concurrent caller waits for it and then answers with its outcome.
+	shutdown_outcome: tokio::sync::Mutex<Option<Option<String>>>,
 	/// The mounted origin private file system, released after the tree is
 	/// closed
 	#[cfg(target_family = "wasm")]
@@ -464,6 +469,7 @@ impl Datastore {
 			shutting_down,
 			marks,
 			storage_memory,
+			shutdown_outcome: tokio::sync::Mutex::new(None),
 			background_flusher,
 		}
 	}
@@ -583,6 +589,7 @@ impl Datastore {
 				shutting_down,
 				marks,
 				storage_memory,
+				shutdown_outcome: tokio::sync::Mutex::new(None),
 				fs,
 				flusher_stopped,
 			})
@@ -594,7 +601,32 @@ impl Datastore {
 	///
 	/// The tree is closed first and then the file system, which releases the
 	/// database's lock on the origin private file system in a browser.
+	///
+	/// A later shutdown answers with the first one's outcome: once the tree is
+	/// marked closed a second close has nothing to do and would return Ok, so
+	/// a caller that shuts down after another, such as the embedded engine's
+	/// router before its owner, would otherwise take a failed close as clean.
 	pub async fn shutdown(&self) -> Result<()> {
+		// LYNX PATCH (t_fd9cd3f29126): the first shutdown to finish decides
+		// the outcome every later one returns.
+		let mut outcome = self.shutdown_outcome.lock().await;
+		if let Some(earlier) = outcome.as_ref() {
+			return match earlier {
+				None => Ok(()),
+				Some(message) => Err(Error::Datastore(message.clone())),
+			};
+		}
+		let result = self.close_once().await;
+		*outcome = Some(match &result {
+			Ok(()) => None,
+			Err(Error::Datastore(message)) => Some(message.clone()),
+			Err(error) => Some(error.to_string()),
+		});
+		result
+	}
+
+	/// The shutdown sequence itself, run once by [`Datastore::shutdown`].
+	async fn close_once(&self) -> Result<()> {
 		// Refuse every commit that has not applied yet
 		self.shutting_down.store(true, Ordering::Release);
 		// Stop the interval flusher of a browser database
@@ -2217,6 +2249,8 @@ mod written_by_3x_test {
 		tx.set(Key::from(b"k".as_slice()), b"v".to_vec()).await.unwrap();
 		tx.commit().await.unwrap();
 		Datastore::shutdown(&ds).await.unwrap();
+		// A shutdown after a clean one is clean too.
+		Datastore::shutdown(&ds).await.unwrap();
 		drop(ds);
 		assert_eq!(written_by_3x(&path), None);
 		let ds = Datastore::new(&path, SurrealKvConfig::default()).await.unwrap();
@@ -2239,7 +2273,9 @@ mod written_by_3x_test {
 	/// A close the tree cannot finish, here because no file can be made in
 	/// the database's directories, fails the shutdown, so its caller does not
 	/// take the database as closed cleanly; a second shutdown, of the tree
-	/// already marked closed, returns Ok.
+	/// already marked closed, returns the same failure, so a caller that shuts
+	/// down after another (the embedded engine's router first, its owner
+	/// second) learns it too.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn a_close_that_fails_fails_the_shutdown() {
@@ -2267,7 +2303,10 @@ mod written_by_3x_test {
 			"a close that fails fails the shutdown: {failed:?}"
 		);
 		let again = Datastore::shutdown(&ds).await;
-		assert!(again.is_ok(), "a second shutdown of a closed tree: {again:?}");
+		assert!(
+			matches!((&failed, &again), (Err(Error::Datastore(first)), Err(Error::Datastore(second))) if first == second),
+			"a second shutdown repeats the first one's failure: {again:?}"
+		);
 		drop(ds);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
