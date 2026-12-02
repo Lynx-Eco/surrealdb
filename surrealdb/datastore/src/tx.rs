@@ -3053,7 +3053,17 @@ impl Transaction {
 		self.end_live_write();
 		let cleanup_result = self.run_rollback_actions().await;
 		let release_result = self.release_index_build_reservations().await;
-		self.discard_commit_actions().await;
+		// LYNX PATCH (t_bf0b3a724de9): a transaction already finished, by its
+		// commit or an earlier cancel, keeps what was queued for its owner. The
+		// engine closes a transaction once, so whichever finished it settles
+		// those actions: a commit runs them and hands its after-commit waits to
+		// the owner, and a failed commit or a cancel discards them itself. A
+		// cancel that loses that race, such as an index build's cancel of the
+		// statement that started it once the statement has committed, must not
+		// empty the queue the committed owner is about to await.
+		if !matches!(result, Err(KvsError::TransactionFinished)) {
+			self.discard_commit_actions().await;
+		}
 		self.emit_transaction_event(match &result {
 			Ok(_) => Outcome::Cancelled,
 			Err(_) => Outcome::Error,
@@ -17588,6 +17598,37 @@ mod save_point_scope_tests {
 			wait.wait(None).await.unwrap();
 		}
 		assert_eq!(runs(&ran), 1, "only the wait queued before the save point is awaited");
+	}
+
+	/// A cancel that reaches a transaction its commit already finished leaves
+	/// the after-commit waits queued, so the owner that committed still awaits
+	/// them; a cancel that finishes an open transaction discards them.
+	#[tokio::test]
+	async fn a_cancel_after_the_commit_keeps_the_after_commit_waits() {
+		let waits = AfterCommitWaits::default();
+		let tx = transaction().await.with_after_commit_waits(&waits);
+		let ran = counter();
+		queue_wait(&tx, &ran).await;
+		tx.commit().await.unwrap();
+		let late = tx.cancel().await;
+		assert!(
+			matches!(
+				late.as_ref().map_err(|e| e.downcast_ref::<surrealdb_kvs::Error>()),
+				Err(Some(surrealdb_kvs::Error::TransactionFinished))
+			),
+			"the late cancel reports the transaction finished: {late:?}"
+		);
+		assert_eq!(waits.len().await, 1, "the late cancel keeps the committed owner's wait");
+		for wait in waits.take().await {
+			wait.wait(None).await.unwrap();
+		}
+		assert_eq!(runs(&ran), 1, "the owner awaits the wait it queued");
+
+		let waits = AfterCommitWaits::default();
+		let tx = transaction().await.with_after_commit_waits(&waits);
+		queue_wait(&tx, &ran).await;
+		tx.cancel().await.unwrap();
+		assert_eq!(waits.len().await, 0, "a cancel of an open transaction discards its waits");
 	}
 
 	fn flag() -> Arc<AtomicBool> {
