@@ -64,6 +64,19 @@ impl CatalogEpoch {
 		self.started.fetch_add(1, Ordering::SeqCst);
 		CatalogCommit(self)
 	}
+
+	// LYNX PATCH (t_c2fddd1398f6).
+	/// Count a commit abandoned before its storage commit returned as under way again, before its
+	/// own guard ([`Self::committing`]) is dropped, until [`Self::end_hold`]: the storage may
+	/// still land it.
+	pub(crate) fn hold(&self) {
+		self.started.fetch_add(1, Ordering::SeqCst);
+	}
+
+	/// End a count taken by [`Self::hold`].
+	pub(crate) fn end_hold(&self) {
+		self.finished.fetch_add(1, Ordering::SeqCst);
+	}
 }
 
 /// How many commits of transactions that wrote durable index build state
@@ -92,6 +105,16 @@ impl BuildEpoch {
 	/// took.
 	pub(crate) fn committing(&self) -> CatalogCommit<'_> {
 		self.0.committing()
+	}
+
+	/// [`CatalogEpoch::hold`], for a build-state commit.
+	pub(crate) fn hold(&self) {
+		self.0.hold()
+	}
+
+	/// [`CatalogEpoch::end_hold`], for a build-state commit.
+	pub(crate) fn end_hold(&self) {
+		self.0.end_hold()
 	}
 }
 
@@ -520,6 +543,11 @@ pub struct CommitTriggers {
 	/// work to run between the commit applying and the report.
 	#[cfg(any(test, feature = "test-hooks"))]
 	commit_applied_unknown: Mutex<Option<Option<BeforeCommitHook>>>,
+	/// Work the next storage commit through this datastore runs once it is counted as under way,
+	/// before the storage engine is handed the commit, as the tests of a commit abandoned there
+	/// need.
+	#[cfg(any(test, feature = "test-hooks"))]
+	storage_commit: Mutex<Option<BeforeCommitHook>>,
 }
 
 /// Work a test runs inside a commit, between its covering of pending-state guards and
@@ -616,6 +644,19 @@ impl CommitTriggers {
 	#[cfg(any(test, feature = "test-hooks"))]
 	pub(crate) fn take_commit_applied_unknown(&self) -> Option<Option<BeforeCommitHook>> {
 		self.commit_applied_unknown.lock().take()
+	}
+
+	/// Have the next storage commit through this datastore run `hook` once it is counted as under
+	/// way, before the storage engine is handed the commit (`Transaction::commit_store`).
+	#[cfg(any(test, feature = "test-hooks"))]
+	pub fn set_storage_commit_hook(&self, hook: BeforeCommitHook) {
+		*self.storage_commit.lock() = Some(hook);
+	}
+
+	/// The hook a test set for the next storage commit, taken so it runs once.
+	#[cfg(any(test, feature = "test-hooks"))]
+	pub(crate) fn take_storage_commit_hook(&self) -> Option<BeforeCommitHook> {
+		self.storage_commit.lock().take()
 	}
 
 	/// Record a hot adjacency scope observed by a read, waking the fold task.

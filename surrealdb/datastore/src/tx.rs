@@ -1589,20 +1589,140 @@ impl Drop for AbandonedCommitReservation<'_> {
 
 // LYNX PATCH (sync-plan D3, t_566b82d4ce74).
 /// Keep `reservation` in the in-flight set for
-/// [`crate::triggers::ABANDONED_COMMIT_SETTLE`], as long as the datastore holds
-/// a commit whose outcome it does not know (`hold_abandoned_commit`): its
-/// storage commit may still make its entries visible. Outside a runtime (a
-/// process tearing down) it is dropped at once, as nothing reads the feed then.
+/// [`crate::triggers::ABANDONED_COMMIT_SETTLE`], the settle for which the
+/// datastore keeps a commit abandoned in its storage commit counted as under way
+/// ([`StorageCommit`]): that storage commit may still make its entries visible.
+/// A commit abandoned before its storage commit began keeps the reservation for
+/// the settle all the same, which only delays a reader.
 fn settle_changefeed_reservation(reservation: crate::changefeed_inflight::ChangefeedReservation) {
+	settle_abandoned(reservation, crate::triggers::ABANDONED_COMMIT_SETTLE);
+}
+
+// LYNX PATCH (t_c2fddd1398f6).
+/// Keep `held` for `settle`, on a detached task that drops it however that task
+/// ends. Outside a runtime (a process tearing down) it is dropped at once, as
+/// nothing waits on a commit then.
+fn settle_abandoned<T: Send + 'static>(held: T, settle: Duration) {
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	if tokio::runtime::Handle::try_current().is_err() {
-		drop(reservation);
+		drop(held);
 		return;
 	}
 	common::rt::spawn_detached(async move {
-		sleep(crate::triggers::ABANDONED_COMMIT_SETTLE).await;
-		drop(reservation);
+		sleep(settle).await;
+		drop(held);
 	});
+}
+
+// LYNX PATCH (t_c2fddd1398f6): a commit abandoned while its storage commit may
+// still land stays counted as under way, as its change-feed reservation does.
+/// A storage commit under way ([`Transaction::commit_store`]): counted among the
+/// datastore's catalog commits ([`crate::triggers::CatalogEpoch`]) where it
+/// stamped a catalog version, among its build-state commits
+/// ([`crate::triggers::BuildEpoch`]) where it may have written build state, and
+/// under its transaction's [`crate::triggers::LiveWrites`] epoch as the commit
+/// counted there ([`LiveCommit`]) or the open write (`end_live_write`).
+///
+/// Dropped before its storage commit returned, the commit was abandoned (its
+/// future dropped: a timeout, a lost `select!`, an aborted request task) and the
+/// storage may still land it after every one of those counts has ended. So the
+/// counts are taken again first ([`AbandonedCommitHold`]) and kept for
+/// [`crate::triggers::ABANDONED_COMMIT_SETTLE`]: no index build's wait for the
+/// writes older than it passes it, and no transaction names a catalog or build
+/// state as settled that it may still change, before then.
+struct StorageCommit<'a> {
+	tx: &'a Transaction,
+	/// The [`crate::triggers::LiveWrites`] epoch and shard the transaction was counted
+	/// in as its storage commit began, kept although a concurrent cancel ends its count.
+	live: Option<(u64, crate::triggers::LiveShard)>,
+	catalog: Option<crate::triggers::CatalogCommit<'a>>,
+	build: Option<crate::triggers::CatalogCommit<'a>>,
+	returned: bool,
+}
+
+impl<'a> StorageCommit<'a> {
+	fn begin(tx: &'a Transaction) -> Self {
+		let catalog = tx.changed_catalog().then(|| tx.triggers.catalog_epoch.committing());
+		let build = tx.tr.wrote_build_state().then(|| tx.triggers.build_epoch.committing());
+		let epoch = tx.live_write_epoch.load(Ordering::SeqCst);
+		Self {
+			tx,
+			live: (epoch != NO_LIVE_EPOCH).then_some((epoch, tx.live_shard)),
+			catalog,
+			build,
+			returned: false,
+		}
+	}
+
+	/// The storage commit returned, with its outcome: the counts end as the guard is dropped.
+	fn returned(&mut self) {
+		self.returned = true;
+	}
+}
+
+impl Drop for StorageCommit<'_> {
+	fn drop(&mut self) {
+		if self.returned {
+			return;
+		}
+		// Taken before the fields below end the commit's own counts, so no reader
+		// sees the commit ended in between.
+		let hold = AbandonedCommitHold::take(
+			Arc::clone(&self.tx.triggers),
+			self.live,
+			self.catalog.is_some(),
+			self.build.is_some(),
+		);
+		settle_abandoned(hold, crate::triggers::ABANDONED_COMMIT_SETTLE);
+	}
+}
+
+/// The counts of a commit abandoned before its outcome was known, kept as under
+/// way until this is dropped ([`StorageCommit`]).
+struct AbandonedCommitHold {
+	triggers: Arc<CommitTriggers>,
+	live: Option<(u64, crate::triggers::LiveShard)>,
+	catalog: bool,
+	build: bool,
+}
+
+impl AbandonedCommitHold {
+	fn take(
+		triggers: Arc<CommitTriggers>,
+		live: Option<(u64, crate::triggers::LiveShard)>,
+		catalog: bool,
+		build: bool,
+	) -> Self {
+		if let Some((epoch, shard)) = live {
+			triggers.live_writes.hold_commit(epoch, shard);
+		}
+		if catalog {
+			triggers.catalog_epoch.hold();
+		}
+		if build {
+			triggers.build_epoch.hold();
+		}
+		Self {
+			triggers,
+			live,
+			catalog,
+			build,
+		}
+	}
+}
+
+impl Drop for AbandonedCommitHold {
+	fn drop(&mut self) {
+		if let Some((epoch, shard)) = self.live {
+			self.triggers.live_writes.end_commit(epoch, shard);
+		}
+		if self.catalog {
+			self.triggers.catalog_epoch.end_hold();
+		}
+		if self.build {
+			self.triggers.build_epoch.end_hold();
+		}
+	}
 }
 
 /// A commit counted as under way by [`crate::triggers::LiveWrites`] until dropped.
@@ -3106,7 +3226,12 @@ impl Transaction {
 		// LYNX PATCH (sync-plan D3): a cancelled transaction's change-feed
 		// entries never become visible, so its reservation (taken when a commit
 		// that falls back here had stored them) leaves the in-flight set.
-		drop(self.changefeed_reservation.lock().take());
+		// LYNX PATCH (t_c2fddd1398f6): unless this cancel found the transaction
+		// already finished, by a commit another holder may still have under way:
+		// that commit decides the reservation.
+		if !matches!(result, Err(KvsError::TransactionFinished)) {
+			drop(self.changefeed_reservation.lock().take());
+		}
 		self.end_live_write();
 		let cleanup_result = self.run_rollback_actions().await;
 		let release_result = self.release_index_build_reservations().await;
@@ -3340,8 +3465,10 @@ impl Transaction {
 	/// [`Self::commit_bare`].
 	pub async fn cancel_bare(&self) -> Result<()> {
 		let cancelled = self.tr.cancel().await;
-		// LYNX PATCH (sync-plan D3): as in `cancel_body`.
-		drop(self.changefeed_reservation.lock().take());
+		// LYNX PATCH (sync-plan D3; t_c2fddd1398f6): as in `cancel_body`.
+		if !matches!(cancelled, Err(KvsError::TransactionFinished)) {
+			drop(self.changefeed_reservation.lock().take());
+		}
 		self.end_live_write();
 		Ok(cancelled?)
 	}
@@ -7906,38 +8033,42 @@ impl Transaction {
 	///
 	/// A transaction that holds writes back for an index it defines notes that it is handing its
 	/// commit to the storage engine first ([`Self::hold_writes_for_definition`]).
+	///
+	/// A commit abandoned before its storage commit returned stays counted for the settle
+	/// ([`StorageCommit`]).
 	async fn commit_store(&self) -> std::result::Result<(), KvsError> {
-		let _counted = self.changed_catalog().then(|| self.triggers.catalog_epoch.committing());
-		let _build_counted =
-			self.tr.wrote_build_state().then(|| self.triggers.build_epoch.committing());
+		let mut storage = StorageCommit::begin(self);
 		if self.triggers.live_writes.holds_writes() {
 			self.triggers.live_writes.begin_definition_commit(self.serial);
+		}
+		#[cfg(any(test, feature = "test-hooks"))]
+		if let Some(hook) = self.triggers.take_storage_commit_hook() {
+			hook().await;
 		}
 		let committed = if self.sync_deferred.load(Ordering::Relaxed) {
 			self.tr.commit_deferred().await
 		} else {
 			self.tr.commit().await
 		};
+		storage.returned();
 		self.end_live_write();
 		committed
 	}
 
 	/// Keep this write transaction's commit, abandoned before its outcome was known, counted as
-	/// under way in its epoch for `settle` ([`crate::triggers::ABANDONED_COMMIT_SETTLE`]), since
-	/// the storage may still land it: this node answers no write barrier that would pass it before
-	/// then.
+	/// under way in its epoch for `settle`, as [`StorageCommit`] does for
+	/// [`crate::triggers::ABANDONED_COMMIT_SETTLE`].
+	#[cfg(test)]
 	fn hold_abandoned_commit(&self, settle: std::time::Duration) {
 		let epoch = self.live_write_epoch.load(Ordering::SeqCst);
 		if epoch == NO_LIVE_EPOCH {
 			return;
 		}
-		let shard = self.live_shard;
-		self.triggers.live_writes.hold_commit(epoch, shard);
-		let triggers = Arc::clone(&self.triggers);
-		common::rt::spawn_detached(async move {
-			sleep(settle).await;
-			triggers.live_writes.end_commit(epoch, shard);
-		});
+		let held = Some((epoch, self.live_shard));
+		settle_abandoned(
+			AbandonedCommitHold::take(Arc::clone(&self.triggers), held, false, false),
+			settle,
+		);
 	}
 
 	/// Admit this transaction's commit, which counts as under way until the answered guard is
@@ -7996,7 +8127,7 @@ impl Transaction {
 		match common::time::timeout(bound, self.commit_store()).await {
 			Ok(committed) => committed,
 			Err(_) => {
-				self.hold_abandoned_commit(crate::triggers::ABANDONED_COMMIT_SETTLE);
+				// The abandoned storage commit stays counted for the settle ([`StorageCommit`]).
 				self.end_live_write();
 				Err(KvsError::CommitOutcomeUnknown(format!(
 					"the commit did not return within {bound:?}"
@@ -17939,6 +18070,96 @@ mod speculation_tests {
 		assert!(!live.ended_since(since), "nor before its settle has elapsed");
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		assert!(live.ended_since(since), "it has landed, or never will, once it has");
+	}
+
+	// LYNX PATCH (t_c2fddd1398f6).
+	/// A commit whose future is dropped while its storage commit is under way (a timeout, a lost
+	/// `select!`, an aborted request task) may still be landed by the storage, so its write stays
+	/// counted in its epoch, and its catalog and build-state commits stay counted as under way,
+	/// until the settle: no wait for the writes older than it passes it, and no transaction names
+	/// the catalog or build state it may still change as settled, even though the transaction
+	/// itself has ended.
+	#[tokio::test]
+	async fn a_commit_dropped_in_its_storage_commit_stays_counted_until_it_settles() {
+		use std::borrow::Cow;
+		use std::time::Duration;
+
+		use surrealdb_kvs::key::KVKey;
+
+		use crate::catalog::{DatabaseId, IndexId, NamespaceId};
+		use crate::key::schema::BuildStateKey;
+		use crate::triggers::ABANDONED_COMMIT_SETTLE;
+		use crate::val::TableName;
+
+		let (tf, sequences) = factory().await;
+		let triggers = tf.commit_triggers();
+		let (ns, db, tb) = (NamespaceId(1), DatabaseId(1), TableName::new("t"));
+		let tx = Arc::new(tf.transaction(TransactionType::Write, sequences).await.unwrap());
+		tx.bump_catalog_version(ns, db, &tb).await.unwrap();
+		let state = BuildStateKey {
+			ns,
+			db,
+			tb: Cow::Borrowed(&tb),
+			ix: IndexId(4),
+		}
+		.encode_key()
+		.unwrap();
+		tx.set(state, b"state".to_vec()).await.unwrap();
+		let live = tf.live_writes();
+		let since = live.advance();
+
+		// The commit stops once counted as under way, before the storage engine is
+		// handed it, until its caller stops waiting.
+		let entered = Arc::new(tokio::sync::Notify::new());
+		let hook_entered = Arc::clone(&entered);
+		triggers.set_storage_commit_hook(Box::new(move || {
+			Box::pin(async move {
+				hook_entered.notify_one();
+				std::future::pending::<()>().await;
+			})
+		}));
+		let committer = {
+			let tx = Arc::clone(&tx);
+			tokio::spawn(async move { tx.commit().await })
+		};
+		entered.notified().await;
+		committer.abort();
+		assert!(committer.await.unwrap_err().is_cancelled());
+		drop(tx);
+		assert!(!live.ended_since(since), "the abandoned commit may still land");
+		assert_eq!(triggers.catalog_epoch.settled(), None, "it may still change the catalog");
+		assert_eq!(triggers.build_epoch.settled(), None, "it may still change build state");
+
+		tokio::time::pause();
+		tokio::time::sleep(ABANDONED_COMMIT_SETTLE + Duration::from_secs(1)).await;
+		for _ in 0..100 {
+			if live.ended_since(since) {
+				break;
+			}
+			tokio::task::yield_now().await;
+		}
+		assert!(live.ended_since(since), "it has landed, or never will, once it has settled");
+		assert!(triggers.catalog_epoch.settled().is_some());
+		assert!(triggers.build_epoch.settled().is_some());
+	}
+
+	// LYNX PATCH (t_c2fddd1398f6).
+	/// A cancel that finds its transaction already finished, by a commit another holder of it may
+	/// still have under way, leaves the change-feed reservation to that commit, which releases it
+	/// once its storage commit returns or keeps it for the settle if abandoned.
+	#[tokio::test]
+	async fn a_cancel_that_finds_its_transaction_finished_leaves_the_reservation() {
+		use crate::changefeed_inflight::ChangefeedReservation;
+
+		let (tf, sequences) = factory().await;
+		let tx = tf.transaction(TransactionType::Write, sequences).await.unwrap();
+		*tx.changefeed_reservation.lock() = Some(ChangefeedReservation::take(u128::MAX - 7));
+		// The commit under way has finished the storage transaction already.
+		tx.tr.cancel().await.unwrap();
+		assert!(tx.cancel().await.is_err(), "the transaction was finished");
+		assert!(tx.changefeed_reservation.lock().is_some(), "cancel left it to the commit");
+		assert!(tx.cancel_bare().await.is_err(), "the transaction was finished");
+		assert!(tx.changefeed_reservation.lock().is_some(), "cancel_bare left it to the commit");
 	}
 
 	/// A write set aside for a build and counted back in answers the epoch its snapshot was taken
