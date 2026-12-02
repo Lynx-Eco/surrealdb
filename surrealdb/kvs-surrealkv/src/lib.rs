@@ -511,14 +511,21 @@ impl Datastore {
 		if let Some(background_flusher) = &self.background_flusher {
 			background_flusher.shutdown()?;
 		}
+		// LYNX PATCH (t_e443e6c506cc): a WAL that could not be flushed and a
+		// tree that could not be closed are the caller's to know, as the files
+		// below are: the caller of a shutdown that returns Ok takes the
+		// database as closed cleanly. The close still runs after a failed
+		// flush, and the first error is returned.
 		// Flush WAL before closing
-		if let Err(e) = self.db.flush_wal(true) {
+		let flushed = self.db.flush_wal(true).map_err(|e| {
 			error!(target: TARGET, "An error occurred flushing the WAL buffer to disk: {e}");
-		}
+			Error::Datastore(format!("The WAL buffer could not be flushed to disk: {e}"))
+		});
 		// Close the database
-		if let Err(e) = self.db.close().await {
+		let closed = self.db.close().await.map_err(|e| {
 			error!(target: TARGET, "An error occurred closing the database: {e}");
-		}
+			Error::Datastore(format!("The database could not be closed: {e}"))
+		});
 		// Release the files of the database
 		// A failure to release them leaves the database locked, which the caller must know
 		#[cfg(target_family = "wasm")]
@@ -528,8 +535,7 @@ impl Datastore {
 				"The files of the database could not be released, so it stays locked: {e}"
 			)));
 		}
-		// Nothing to do here
-		Ok(())
+		flushed.and(closed)
 	}
 
 	/// Start a new transaction
@@ -2015,6 +2021,54 @@ mod written_by_3x_test {
 		assert_eq!(written_by_3x(&path), None);
 		let ds = Datastore::new(&path, SurrealKvConfig::default()).await.unwrap();
 		Datastore::shutdown(&ds).await.unwrap();
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Sets the permissions of `dir` and of every directory below it.
+	#[cfg(unix)]
+	fn set_dir_modes(dir: &std::path::Path, mode: u32) {
+		use std::os::unix::fs::PermissionsExt;
+		for entry in std::fs::read_dir(dir).unwrap().flatten() {
+			if entry.file_type().unwrap().is_dir() {
+				set_dir_modes(&entry.path(), mode);
+			}
+		}
+		std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+	}
+
+	/// A close the tree cannot finish, here because no file can be made in
+	/// the database's directories, fails the shutdown, so its caller does not
+	/// take the database as closed cleanly; a second shutdown, of the tree
+	/// already marked closed, returns Ok.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_close_that_fails_fails_the_shutdown() {
+		let dir = scratch("surrealkv_close_fails");
+		let path = dir.to_string_lossy().into_owned();
+		let ds = Datastore::new(&path, SurrealKvConfig::default()).await.unwrap();
+		let tx = ds.transaction(TransactionType::Write).await.unwrap();
+		tx.set(Key::from(b"k".as_slice()), b"v".to_vec()).await.unwrap();
+		tx.commit().await.unwrap();
+		set_dir_modes(&dir, 0o555);
+		// A user the modes do not bind, such as root, can still make a file.
+		let probe = dir.join("probe");
+		if std::fs::write(&probe, b"").is_ok() {
+			let _ = std::fs::remove_file(&probe);
+			set_dir_modes(&dir, 0o755);
+			Datastore::shutdown(&ds).await.unwrap();
+			let _ = std::fs::remove_dir_all(&dir);
+			eprintln!("skipped: read-only directories do not bind this user");
+			return;
+		}
+		let failed = Datastore::shutdown(&ds).await;
+		set_dir_modes(&dir, 0o755);
+		assert!(
+			matches!(&failed, Err(Error::Datastore(m)) if m.contains("could not be closed")),
+			"a close that fails fails the shutdown: {failed:?}"
+		);
+		let again = Datastore::shutdown(&ds).await;
+		assert!(again.is_ok(), "a second shutdown of a closed tree: {again:?}");
+		drop(ds);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
