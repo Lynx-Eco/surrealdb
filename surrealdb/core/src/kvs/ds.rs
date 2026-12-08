@@ -2504,17 +2504,21 @@ impl Datastore {
 	}
 
 	/// Drops what this datastore holds in memory only to save a read of the
-	/// store: the three index caches (HNSW, full-text and graph resolve), the
-	/// HNSW graphs loaded in memory, the catalog snapshots shared across
-	/// transactions (the JWKS documents stay) and the catalog definitions kept
-	/// per catalog epoch, among them the compiled field definitions of every
-	/// table read. For an embedding application that is asked to give memory
-	/// back.
+	/// store or a compilation: the three index caches (HNSW, full-text and graph
+	/// resolve), the HNSW graphs loaded in memory, the catalog snapshots shared
+	/// across transactions (the JWKS documents stay), the catalog definitions
+	/// kept per catalog epoch, among them the compiled field and event
+	/// definitions of every table read, and the compiled units the node keeps for
+	/// later requests (table reads, permissions, statements, closures and
+	/// function bodies, for client queries and for edge reads alike). For an
+	/// embedding application that is asked to give memory back.
 	///
-	/// Nothing is lost: each is read again from the store when it is next
-	/// needed, which costs that read, and for an HNSW index a load of its graph.
-	/// A query or write under way keeps what it already holds. The storage
-	/// engine's block cache is not among them.
+	/// Nothing is lost: each is read again from the store, or compiled again,
+	/// when it is next needed, which costs that read or that compilation, and
+	/// for an HNSW index a load of its graph. A query or write under way keeps
+	/// what it already holds. Not among them: the storage engine's block cache,
+	/// the DiskANN graph cache, and the bounds of the caches, which stay as they
+	/// are ([`Self::resize_index_caches`]).
 	#[cfg_attr(
 		feature = "observability",
 		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
@@ -2524,6 +2528,15 @@ impl Datastore {
 		self.index_stores.evict_hnsw_indexes().await;
 		self.cache.evict_unpinned();
 		self.triggers.clear_epoch_catalog();
+		self.compiled_units.clear();
+		self.edge_compiled_units.clear();
+	}
+
+	/// How many keys the node keeps compiled units for, for client queries and
+	/// edge reads together.
+	#[cfg(test)]
+	pub(crate) fn compiled_units_len(&self) -> usize {
+		self.compiled_units.len() + self.edge_compiled_units.len()
 	}
 
 	/// How many commits through this datastore have written change-feed

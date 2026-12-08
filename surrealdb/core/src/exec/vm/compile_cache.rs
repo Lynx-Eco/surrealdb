@@ -615,6 +615,22 @@ impl<V: Clone + Send + Sync + 'static> UnitCache<V> {
 		self.entries.as_ref().map_or(0, |entries| entries.capacity() as usize)
 	}
 
+	/// How many keys this cache holds units for.
+	#[cfg(test)]
+	pub(crate) fn len(&self) -> usize {
+		self.entries.as_ref().map_or(0, |entries| entries.len())
+	}
+
+	/// Drops every key's units, as the capacity evicts a key's. A request
+	/// compiles the unit again, and keeps it; a request under way keeps the
+	/// flight it holds, and a key whose first flight is being set up is left to
+	/// it.
+	pub(crate) fn clear(&self) {
+		if let Some(entries) = &self.entries {
+			entries.retain(|_, _| false);
+		}
+	}
+
 	/// The unit for `key` linked into `frame`, as the transaction `txn` and
 	/// the planning context `ctx` would compile it: the one kept where it
 	/// still holds for them, the one a concurrent request's flight compiles,

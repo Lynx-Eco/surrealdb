@@ -38,10 +38,12 @@ async fn clearing_the_caches_drops_the_catalog_kept_and_changes_no_answer() {
 		ds.cache().len() + ds.commit_triggers().epoch_catalog_len() > 0,
 		"the reads kept catalog definitions"
 	);
+	assert_ne!(ds.compiled_units_len(), 0, "the reads kept compiled units");
 
 	ds.clear_caches().await;
 	assert!(ds.cache().is_empty(), "the shared catalog snapshots are dropped");
 	assert_eq!(ds.commit_triggers().epoch_catalog_len(), 0, "the epoch's definitions are dropped");
+	assert_eq!(ds.compiled_units_len(), 0, "the compiled units are dropped");
 	assert_eq!(ds.index_store().cache_bytes(), IndexCacheBytes::default());
 
 	let after = select(&ds, "SELECT name FROM person; SELECT * FROM person:1;").await;
