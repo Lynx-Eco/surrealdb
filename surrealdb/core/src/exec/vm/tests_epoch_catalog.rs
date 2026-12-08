@@ -838,3 +838,84 @@ async fn a_delete_compiles_no_field_of_a_table_it_does_not_touch() {
 	);
 	reader.cancel().await.expect("cancelled");
 }
+
+const WALKED_TABLES: &str = "
+	DEFINE TABLE person SCHEMAFULL;
+	DEFINE FIELD name ON person TYPE string;
+	DEFINE TABLE log SCHEMALESS;
+	DEFINE TABLE plain SCHEMAFULL;
+	DEFINE FIELD a ON plain TYPE string;
+	DEFINE FIELD b ON plain TYPE option<int> DEFAULT 1;
+	DEFINE EVENT noted ON plain WHEN $event = 'CREATE' THEN { CREATE log SET at = 1 };
+	DEFINE TABLE refd SCHEMALESS;
+	DEFINE FIELD target ON refd TYPE record<person> REFERENCE;
+";
+
+/// The walk over every table, which a write whose target is evaluated plans with, reads each
+/// table's fields and events without keeping them: it visits every table once per catalog epoch,
+/// and what it kept was the compiled schema of every table.
+#[tokio::test]
+async fn the_every_table_walk_keeps_no_compiled_field_or_event() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let ds = db.datastore();
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	let walked = super::speculate::every_table_reach(&reader, ns, db_id, false)
+		.await
+		.expect("the catalog reads");
+	for name in ["person", "log", "plain", "refd"] {
+		let table = TableName::from(name);
+		assert!(walked.tables().contains(&table), "the walk visits `{name}`");
+		assert!(
+			!reader.holds_fields_for_test(ns, db_id, &table),
+			"no compiled field list of `{name}` is kept"
+		);
+		assert!(
+			!reader.holds_events_for_test(ns, db_id, &table),
+			"no compiled event list of `{name}` is kept"
+		);
+	}
+	reader.cancel().await.expect("cancelled");
+}
+
+/// A read that keeps nothing answers what a read that keeps would, and answers a list the
+/// transaction already holds without compiling it again.
+#[tokio::test]
+async fn an_unkept_read_answers_the_kept_list() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let ds = db.datastore();
+	let plain = TableName::from("plain");
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	let compiled = reader.all_tb_fields_unkept(ns, db_id, &plain).await.expect("read");
+	let events = reader.all_tb_events_unkept(ns, db_id, &plain).await.expect("read");
+	assert_eq!(events.len(), 1, "the one event of `plain`");
+	assert!(!reader.holds_fields_for_test(ns, db_id, &plain), "the unkept read kept nothing");
+	let kept = reader.all_tb_fields(ns, db_id, &plain, None).await.expect("read");
+	assert_eq!(*compiled, *kept, "the same definitions");
+	let held = reader.all_tb_fields_unkept(ns, db_id, &plain).await.expect("read");
+	assert!(Arc::ptr_eq(&held, &kept), "a list the transaction holds is answered");
+	reader.cancel().await.expect("cancelled");
+}
+
+/// A delete whose target is evaluated plans with the walk over every table, and leaves no
+/// compiled field or event list of a table it does not write.
+#[tokio::test]
+async fn a_delete_of_an_evaluated_target_keeps_no_other_tables_schema() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let plain = TableName::from("plain");
+	run(ds, &owner, "CREATE person:1 SET name = 'ann'").await;
+	run(ds, &owner, "FOR $t IN ['person'] { DELETE type::record($t, 1); }").await;
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	assert!(
+		!reader.holds_fields_for_test(ns, db_id, &plain),
+		"the delete kept no compiled field of `plain` for the epoch"
+	);
+	assert!(
+		!reader.holds_events_for_test(ns, db_id, &plain),
+		"the delete kept no compiled event of `plain` for the epoch"
+	);
+	reader.cancel().await.expect("cancelled");
+}

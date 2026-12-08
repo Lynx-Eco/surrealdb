@@ -7723,6 +7723,94 @@ impl Transaction {
 			.collect()
 	}
 
+	/// The fields of `tb` as [`TableProvider::all_tb_fields`] reads them at
+	/// the current version, with the same read noted, and nothing kept.
+	///
+	/// A list this transaction or its catalog epoch already holds is answered.
+	/// Otherwise the table's stored definitions are read and compiled, and the
+	/// list is the caller's alone: it is held neither for the transaction nor
+	/// under the epoch. For a walk over every table of a database that reads
+	/// each table's clauses once, so that the walk does not leave the compiled
+	/// schema of every table behind; a table a statement goes on to read is
+	/// read, compiled and kept then.
+	pub async fn all_tb_fields_unkept(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+	) -> Result<Arc<[catalog::FieldDefinition]>> {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
+		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
+		if let Some(val) = self.cache.get(&qey) {
+			return val.try_into_fds();
+		}
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(held) = shared.get::<Arc<[catalog::FieldDefinition]>>(
+				&crate::cache::epoch::Lookup::Fields(epoch, ns, db, tb),
+			) {
+			return Ok(Arc::clone(&*held));
+		}
+		let range = FieldPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), None).await?;
+		let stored: Arc<[catalog::StoredFieldDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		catalog::fields_from_stored(&stored)
+	}
+
+	/// The events of `tb` as [`TableProvider::all_tb_events`] reads them at
+	/// the current version, with the same read noted, and nothing kept, as
+	/// [`Self::all_tb_fields_unkept`] reads its fields.
+	pub async fn all_tb_events_unkept(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+	) -> Result<Arc<[catalog::EventDefinition]>> {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
+		let qey = cache::tx::Lookup::Evs(ns, db, tb.as_str());
+		if let Some(val) = self.cache.get(&qey) {
+			return val.try_into_evs();
+		}
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(held) = shared.get::<Arc<[catalog::EventDefinition]>>(
+				&crate::cache::epoch::Lookup::Events(epoch, ns, db, tb),
+			) {
+			return Ok(Arc::clone(&*held));
+		}
+		let range = EventPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), None).await?;
+		let stored: Arc<[catalog::StoredEventDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		catalog::from_stored_all(&stored)
+	}
+
+	/// Whether this transaction, or the catalog epoch it names, holds the
+	/// compiled event list of `tb`, as [`Self::holds_fields_for_test`] for
+	/// its fields.
+	#[cfg(any(test, feature = "test-hooks"))]
+	#[doc(hidden)]
+	pub fn holds_events_for_test(&self, ns: NamespaceId, db: DatabaseId, tb: &TableName) -> bool {
+		self.cache.get(&cache::tx::Lookup::Evs(ns, db, tb.as_str())).is_some()
+			|| self.catalog_epoch().is_some_and(|epoch| {
+				self.triggers
+					.epoch_catalog
+					.get::<Arc<[catalog::EventDefinition]>>(&crate::cache::epoch::Lookup::Events(
+						epoch, ns, db, tb,
+					))
+					.is_some()
+			})
+	}
+
 	/// Whether this transaction, or the catalog epoch it names, holds the
 	/// compiled field list of `tb`. Tests read it to assert that a path
 	/// compiled no table it had no need of.
