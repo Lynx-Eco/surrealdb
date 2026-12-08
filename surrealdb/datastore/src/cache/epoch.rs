@@ -90,19 +90,55 @@
 //! under the catalog epoch, on the same contract as the listings above: a write of a table
 //! definition marks the writing transaction as having changed the catalog, a stamp writes `!cv`
 //! and counts, and a write of a field marks it.
+//!
+//! The cache is bounded by count ([`CAPACITY`] definitions, across epochs) unless it is built
+//! bounded in bytes ([`EpochCatalog::bounded`]): each entry then weighs an estimate of the memory
+//! its definition holds once compiled ([`estimate`]), and the bound can be moved while the cache is
+//! in use ([`EpochCatalog::resize`]). Either way, an entry the bound evicts is read from the store
+//! again when it is next needed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use quick_cache::sync::Cache;
-use quick_cache::{Equivalent, UnitWeighter};
-use surrealdb_catalog::{DatabaseId, IndexId, NamespaceId};
+use quick_cache::sync::{Cache, DefaultLifecycle};
+use quick_cache::{DefaultHashBuilder, Equivalent, OptionsBuilder, Weighter};
+use surrealdb_catalog::{
+	DatabaseId, EventDefinition, FieldDefinition, IndexId, NamespaceId, TableDefinition,
+};
 use surrealdb_strand::TableName;
 
 use crate::values::catalog_version::CatalogObjectKind;
 
-/// How many definitions the cache keeps, across epochs.
+/// How many definitions the cache keeps, across epochs, where it is bounded by count; the
+/// estimate of how many it holds where it is bounded in bytes.
 const CAPACITY: usize = 8192;
+
+/// The fewest bytes of the bound each shard of a cache bounded in bytes is given. The cache is
+/// split into shards, each with its share of the bound, and keeps no entry heavier than about its
+/// shard's share: a listing of every table of a database, or the fields of a wide table, has to
+/// fit in one.
+const MIN_SHARD_BYTES: u64 = 512 * 1024;
+
+/// The most shards a cache bounded in bytes is split into.
+const MAX_SHARDS: u64 = 16;
+
+/// What an entry of a cache bounded in bytes is estimated to hold, by what it keeps. The figures
+/// are the heap a compiled definition holds, estimated from the compiled catalog of a schema of a
+/// few hundred tables; a bound is enforced against them, so they are deliberately not low.
+mod weight {
+	/// The key, the cache's slot and a value that lists nothing.
+	pub(super) const ENTRY: u64 = 256;
+	/// A compiled field definition: its kind, its clauses and its permissions.
+	pub(super) const FIELD: u64 = 1_800;
+	/// A compiled event definition: its `WHEN` and `THEN` clauses.
+	pub(super) const EVENT: u64 = 2_048;
+	/// A compiled table definition.
+	pub(super) const TABLE: u64 = 640;
+	/// A table name in a list of names, with its version where the list holds one.
+	pub(super) const NAME: u64 = 64;
+	/// A value a caller derives from the catalog of a database, which may name every table.
+	pub(super) const DERIVED: u64 = 16 * 1024;
+}
 
 #[derive(Hash, Eq, PartialEq)]
 enum Key {
@@ -399,10 +435,68 @@ impl From<Lookup<'_>> for Key {
 /// How many definitions a thread keeps copies of, across catalogs and epochs.
 const LOCAL_SLOTS: usize = 64;
 
+/// The estimated bytes `value`, kept for `lookup`, holds: [`weight::ENTRY`], and for a listing
+/// the estimate of each definition it lists. A value of a type the lookup does not keep weighs
+/// [`weight::ENTRY`] alone.
+fn estimate(lookup: &Lookup<'_>, value: &dyn std::any::Any) -> u64 {
+	let count = |n: usize| n as u64;
+	let listed = match lookup {
+		Lookup::Fields(..) => value
+			.downcast_ref::<Arc<[FieldDefinition]>>()
+			.map(|fields| count(fields.len()) * weight::FIELD),
+		Lookup::Events(..) => value
+			.downcast_ref::<Arc<[EventDefinition]>>()
+			.map(|events| count(events.len()) * weight::EVENT),
+		Lookup::Tables(..) => value
+			.downcast_ref::<Arc<[TableDefinition]>>()
+			.map(|tables| count(tables.len()) * weight::TABLE),
+		Lookup::Views(..) => value
+			.downcast_ref::<(Arc<[TableDefinition]>, Arc<[TableName]>)>()
+			.map(|(views, names)| {
+				count(views.len()) * weight::TABLE + count(names.len()) * weight::NAME
+			}),
+		Lookup::CatalogState(..) => value
+			.downcast_ref::<crate::tx::DatabaseCatalogState>()
+			.map(|state| count(state.tables.len() + state.versions.len()) * weight::NAME),
+		Lookup::Table(..) | Lookup::TableById(..) => Some(weight::TABLE),
+		Lookup::Derived(..) => Some(weight::DERIVED),
+		Lookup::Function(..) | Lookup::FunctionSnapshot(..) => Some(weight::DERIVED),
+		Lookup::Param(..) => Some(weight::FIELD),
+		Lookup::FunctionMemo(..) | Lookup::ObjectVersion(..) => None,
+		Lookup::Namespace(..)
+		| Lookup::Database(..)
+		| Lookup::Version(..)
+		| Lookup::Layouts(..)
+		| Lookup::OnlineIndex(..)
+		| Lookup::IndexShapes(..)
+		| Lookup::ReferenceTargets(..) => None,
+	};
+	weight::ENTRY.saturating_add(listed.unwrap_or(0))
+}
+
+/// A kept definition and its weight against the cache's bound: one where the
+/// cache is bounded by count, its estimated bytes where it is bounded in bytes.
+/// The weight is fixed when the entry is kept, as the cache requires.
+#[derive(Clone)]
+struct Held {
+	value: Arc<dyn std::any::Any + Send + Sync>,
+	weight: u64,
+}
+
+/// Weighs a [`Held`] by the weight it was kept with.
+#[derive(Clone)]
+struct HeldWeight;
+
+impl Weighter<Key, Held> for HeldWeight {
+	fn weight(&self, _key: &Key, held: &Held) -> u64 {
+		held.weight
+	}
+}
+
 /// The catalog definitions read under each catalog epoch, by the epoch and
 /// what names them.
 ///
-/// A definition read through [`Self::get_local`] is also copied into the
+/// With a count bound, a definition read through [`Self::get_local`] is also copied into the
 /// reading thread, which then answers the same lookup from its copy. A thread
 /// keeps a bounded number of copies, and makes at most one for each of them
 /// an epoch; a lookup with no room for a copy is answered from the shared
@@ -416,7 +510,10 @@ pub(crate) struct EpochCatalog {
 	/// Unique among the catalogs of this process, so that a thread's copies
 	/// are answered only through the catalog they were read through.
 	id: std::sync::atomic::AtomicU64,
-	entries: Cache<Key, Arc<dyn std::any::Any + Send + Sync>, UnitWeighter>,
+	entries: Cache<Key, Held, HeldWeight>,
+	/// Whether each entry weighs its estimated bytes against a bound in bytes,
+	/// rather than one against [`CAPACITY`]. Fixed when the cache is built.
+	in_bytes: bool,
 	/// The newest catalog epoch an entry was kept under.
 	newest_catalog: AtomicU64,
 	/// The newest build epoch an entry was kept under.
@@ -430,12 +527,7 @@ fn next_catalog_id() -> u64 {
 
 impl Default for EpochCatalog {
 	fn default() -> Self {
-		Self {
-			id: std::sync::atomic::AtomicU64::new(next_catalog_id()),
-			entries: Cache::with_weighter(CAPACITY, CAPACITY as u64, UnitWeighter),
-			newest_catalog: AtomicU64::new(0),
-			newest_build: AtomicU64::new(0),
-		}
+		Self::bounded(None)
 	}
 }
 
@@ -463,9 +555,44 @@ impl LocalCopy {
 }
 
 impl EpochCatalog {
+	/// A cache bounded to `bytes` of estimated weight, or to [`CAPACITY`]
+	/// definitions where `None`. A bound of `0` bytes keeps nothing.
+	///
+	/// A cache bounded in bytes is split into one shard per [`MIN_SHARD_BYTES`]
+	/// of the bound, at most [`MAX_SHARDS`], each holding its share of the
+	/// bound, and keeps no entry heavier than about its shard's share; the
+	/// split stays as built when [`Self::resize`] moves the bound.
+	pub(crate) fn bounded(bytes: Option<u64>) -> Self {
+		let entries = match bytes {
+			None => Cache::with_weighter(CAPACITY, CAPACITY as u64, HeldWeight),
+			Some(bytes) => {
+				let shards = (bytes / MIN_SHARD_BYTES).clamp(1, MAX_SHARDS) as usize;
+				let options = OptionsBuilder::new()
+					.estimated_items_capacity(CAPACITY)
+					.weight_capacity(bytes)
+					.shards(shards)
+					.build()
+					.expect("valid epoch catalog options");
+				Cache::with_options(
+					options,
+					HeldWeight,
+					DefaultHashBuilder::default(),
+					DefaultLifecycle::default(),
+				)
+			}
+		};
+		Self {
+			id: AtomicU64::new(next_catalog_id()),
+			entries,
+			in_bytes: bytes.is_some(),
+			newest_catalog: AtomicU64::new(0),
+			newest_build: AtomicU64::new(0),
+		}
+	}
+
 	/// The definition kept for `lookup`, as a `T`.
 	pub(crate) fn get<T: Send + Sync + 'static>(&self, lookup: &Lookup<'_>) -> Option<Arc<T>> {
-		self.entries.get(lookup).and_then(|held| held.downcast::<T>().ok())
+		self.entries.get(lookup).and_then(|held| held.value.downcast::<T>().ok())
 	}
 
 	/// The definition kept for `lookup`, as a `T`, answered from this thread's
@@ -475,7 +602,11 @@ impl EpochCatalog {
 		&self,
 		lookup: &Lookup<'_>,
 	) -> Option<Arc<T>> {
-		let id = self.id.load(std::sync::atomic::Ordering::Relaxed);
+		// Thread-local copies would outlive eviction and escape the byte bound.
+		if self.in_bytes {
+			return self.get(lookup);
+		}
+		let id = self.id.load(Ordering::Relaxed);
 		let slot = self.slot(lookup);
 		let held = LOCAL
 			.try_with(|local| {
@@ -530,7 +661,18 @@ impl EpochCatalog {
 		let older = catalog < kept_catalog
 			|| matches!((build, kept_build), (Some(build), Some(kept)) if build < kept);
 		if !older {
-			self.entries.insert(lookup.into(), value);
+			let weight = if self.in_bytes {
+				estimate(&lookup, &*value)
+			} else {
+				1
+			};
+			self.entries.insert(
+				lookup.into(),
+				Held {
+					value,
+					weight,
+				},
+			);
 		}
 	}
 
@@ -564,12 +706,37 @@ impl EpochCatalog {
 		self.entries.len()
 	}
 
+	/// What the kept definitions weigh against the bound: their estimated
+	/// bytes where the cache is bounded in bytes, their count otherwise.
+	pub(crate) fn weight(&self) -> u64 {
+		self.entries.weight()
+	}
+
+	/// Whether the cache is bounded in bytes ([`Self::bounded`]).
+	pub(crate) fn in_bytes(&self) -> bool {
+		self.in_bytes
+	}
+
+	/// Bounds a cache built bounded in bytes to `bytes`, evicting what is over
+	/// it, and answers `true`. A cache bounded by count is left as it is and
+	/// answers `false`: its entries weigh one each, so a bound in bytes cannot
+	/// be held against them.
+	pub(crate) fn resize(&self, bytes: u64) -> bool {
+		if self.in_bytes {
+			self.entries.set_capacity(bytes);
+		}
+		self.in_bytes
+	}
+
 	/// Keep `value` for `lookup`, and answer this thread's next
 	/// [`Self::get_local`] of it with `value` itself, as a copy would be, so a
 	/// thread that read a definition from the store is answered the same
 	/// allocation until its epoch moves.
 	pub(crate) fn insert_local<T: Send + Sync + 'static>(&self, lookup: Lookup<'_>, value: Arc<T>) {
-		let id = self.id.load(std::sync::atomic::Ordering::Relaxed);
+		if self.in_bytes {
+			return self.insert(lookup, value);
+		}
+		let id = self.id.load(Ordering::Relaxed);
 		let slot = self.slot(&lookup);
 		let _ = LOCAL.try_with(|local| {
 			let mut local = local.borrow_mut();
@@ -597,6 +764,18 @@ impl EpochCatalog {
 
 #[cfg(test)]
 mod local_tests {
+	#[test]
+	fn a_local_read_respects_the_byte_bound() {
+		let catalog = EpochCatalog::bounded(Some(1024));
+		let key = Lookup::Namespace(1, "ns");
+		catalog.insert_local(key, Arc::new(1_u64));
+		assert_eq!(*catalog.get_local::<u64>(&key).unwrap(), 1);
+		assert!(catalog.resize(0));
+		assert!(catalog.get_local::<u64>(&key).is_none());
+		catalog.insert_local(key, Arc::new(2_u64));
+		assert!(catalog.get_local::<u64>(&key).is_none());
+	}
+
 	use std::sync::Arc;
 
 	use super::{EpochCatalog, Lookup};
@@ -732,5 +911,65 @@ mod tests {
 		catalog.insert(Lookup::Tables(2, ns, db), Arc::new(String::from("two")));
 		assert!(catalog.get::<String>(&Lookup::Tables(1, ns, db)).is_none());
 		assert_eq!(*held, "one");
+	}
+
+	/// A cache bounded by count weighs one an entry and cannot take a bound in bytes, as the cache
+	/// built by default always did.
+	#[test]
+	fn a_cache_bounded_by_count_weighs_one_an_entry() {
+		let catalog = EpochCatalog::default();
+		let (ns, db) = (NamespaceId(1), DatabaseId(1));
+		for n in 0..3 {
+			catalog.insert(Lookup::Derived(1, ns, DatabaseId(n), "slot"), Arc::new(n));
+		}
+		catalog.insert(Lookup::Tables(1, ns, db), Arc::new(0_u32));
+		assert_eq!(catalog.weight(), 4);
+		assert!(!catalog.in_bytes());
+		assert!(!catalog.resize(1024), "no bound in bytes is taken");
+		assert_eq!(catalog.len(), 4, "nothing is evicted");
+	}
+
+	/// A cache bounded in bytes holds no more than its bound of estimated weight, and a smaller
+	/// bound set while it is in use evicts what is over it.
+	#[test]
+	fn a_cache_bounded_in_bytes_holds_its_bound_and_resizes() {
+		let catalog = EpochCatalog::bounded(Some(8 * weight::ENTRY));
+		assert!(catalog.in_bytes());
+		let ns = NamespaceId(1);
+		for n in 0..32 {
+			catalog.insert(Lookup::Tables(1, ns, DatabaseId(n)), Arc::new(n));
+		}
+		assert!(catalog.weight() <= 8 * weight::ENTRY, "held {}", catalog.weight());
+		assert!(catalog.len() <= 8);
+		assert_ne!(catalog.len(), 0, "what fits is kept");
+		assert!(catalog.resize(2 * weight::ENTRY));
+		assert!(catalog.weight() <= 2 * weight::ENTRY, "held {}", catalog.weight());
+		assert!(catalog.len() <= 2);
+		let none = EpochCatalog::bounded(Some(0));
+		none.insert(Lookup::Tables(1, ns, DatabaseId(1)), Arc::new(1_u32));
+		assert_eq!(none.len(), 0, "a bound of 0 bytes keeps nothing");
+	}
+
+	/// A listing weighs the estimate of each definition it lists.
+	#[test]
+	fn a_listing_weighs_what_it_lists() {
+		let (ns, db, tb) = (NamespaceId(1), DatabaseId(1), TableName::from("person"));
+		let views: (Arc<[TableDefinition]>, Arc<[TableName]>) =
+			(Arc::from(Vec::new()), Arc::from(vec![TableName::from("a"), TableName::from("b")]));
+		assert_eq!(
+			estimate(&Lookup::Views(1, ns, db, &tb), &views),
+			weight::ENTRY + 2 * weight::NAME
+		);
+		let fields: Arc<[FieldDefinition]> = Arc::from(Vec::new());
+		assert_eq!(estimate(&Lookup::Fields(1, ns, db, &tb), &fields), weight::ENTRY);
+		assert_eq!(
+			estimate(&Lookup::Table(1, "ns", "db", &tb), &0_u32),
+			weight::ENTRY + weight::TABLE
+		);
+		assert_eq!(
+			estimate(&Lookup::Fields(1, ns, db, &tb), &0_u32),
+			weight::ENTRY,
+			"an unknown type"
+		);
 	}
 }
