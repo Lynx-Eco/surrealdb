@@ -85,6 +85,23 @@ pub struct TermScope {
 	generation: u64,
 }
 
+#[cfg(test)]
+impl TermScope {
+	/// The scope of index 3 of table `t` in namespace 1, database 2, at
+	/// `generation` under catalog version `catalog`, for tests outside this
+	/// module.
+	pub(crate) fn for_test(generation: u64, catalog: u128) -> Self {
+		Self {
+			ns: NamespaceId(1),
+			db: DatabaseId(2),
+			table: "t".into(),
+			ix: IndexId(3),
+			catalog: Uuid::from_u128(catalog),
+			generation,
+		}
+	}
+}
+
 impl TermScope {
 	/// The scope `tx` reads index `ikb` at, or `None` where its state is read
 	/// uncached: `tx` may write, the table carries no catalog version, or no
@@ -315,6 +332,30 @@ impl FullTextCache {
 		self.entries.is_some()
 	}
 
+	/// The bytes the cache holds now, as its weigher counts them.
+	pub fn weight(&self) -> u64 {
+		self.entries.as_ref().map_or(0, |entries| entries.weight())
+	}
+
+	/// Drops every cached term and document; the next read of each reads the
+	/// index. A fill under way when this runs is left to finish, and lands.
+	pub fn clear(&self) {
+		if let Some(entries) = &self.entries {
+			entries.drain().for_each(drop);
+		}
+	}
+
+	/// Bounds the cache to roughly `size` bytes, evicting what is over it. The
+	/// shards keep the count the cache was built with, so a bound well below
+	/// the one it was built with refuses entries a shard can no longer hold. A
+	/// cache built with a size of zero holds nothing, and a new bound does not
+	/// change that.
+	pub fn set_capacity(&self, size: u64) {
+		if let Some(entries) = &self.entries {
+			entries.set_capacity(size);
+		}
+	}
+
 	/// How many documents' stored state the cache holds now.
 	pub fn documents(&self) -> usize {
 		self.entries.as_ref().map_or(0, |entries| {
@@ -466,6 +507,37 @@ mod tests {
 		assert!(cache.term(&scope(6, 9), "hello").is_none(), "another generation");
 		assert!(cache.term(&scope(5, 10), "hello").is_none(), "another incarnation");
 		assert!(cache.term(&scope(5, 9), "world").is_none(), "another term");
+	}
+
+	/// A clear empties the cache, which then fills again; a smaller bound
+	/// evicts down to it; a disabled cache stays empty.
+	#[test]
+	fn the_cache_clears_and_resizes() {
+		let cache = FullTextCache::new(16 * 1024 * 1024);
+		for doc in 0..100u64 {
+			let document = Arc::new(StoredDocument {
+				length: Some(doc),
+				terms: None,
+			});
+			cache.insert_document(&scope(5, 9), doc, document);
+		}
+		assert_eq!(cache.documents(), 100);
+		assert!(cache.weight() > 0);
+		cache.clear();
+		assert_eq!(cache.documents(), 0);
+		assert_eq!(cache.weight(), 0);
+		assert!(cache.document(&scope(5, 9), 3).is_none());
+		let bitmap: RoaringTreemap = [1u64, 2, 3].into_iter().collect();
+		cache.insert_term(&scope(5, 9), "hello", Compacted::Bitmap(bitmap), None);
+		assert!(cache.term(&scope(5, 9), "hello").is_some(), "the cache fills again");
+		cache.set_capacity(0);
+		assert_eq!(cache.weight(), 0, "a bound of zero evicts everything");
+
+		let disabled = FullTextCache::new(0);
+		disabled.set_capacity(1024 * 1024);
+		assert!(!disabled.enabled());
+		assert_eq!(disabled.weight(), 0);
+		disabled.clear();
 	}
 
 	/// A document's stored state is served to the scope it was cached under

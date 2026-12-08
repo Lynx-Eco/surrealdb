@@ -17,6 +17,8 @@ mod changefeed_gc_test;
 #[cfg(feature = "kv-mem")]
 mod changefeed_reservation_test;
 #[cfg(feature = "kv-mem")]
+mod clear_caches_test;
+#[cfg(feature = "kv-mem")]
 mod compatibility_test;
 #[cfg(any(feature = "kv-mem", feature = "kv-surrealkv"))]
 mod doc_id_claim_test;

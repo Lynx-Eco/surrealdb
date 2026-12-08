@@ -2503,6 +2503,47 @@ impl Datastore {
 		&self.index_stores
 	}
 
+	/// Drops what this datastore holds in memory only to save a read of the
+	/// store: the three index caches (HNSW, full-text and graph resolve), the
+	/// HNSW graphs loaded in memory, the catalog snapshots shared across
+	/// transactions (the JWKS documents stay) and the catalog definitions kept
+	/// per catalog epoch, among them the compiled field definitions of every
+	/// table read. For an embedding application that is asked to give memory
+	/// back.
+	///
+	/// Nothing is lost: each is read again from the store when it is next
+	/// needed, which costs that read, and for an HNSW index a load of its graph.
+	/// A query or write under way keeps what it already holds. The storage
+	/// engine's block cache is not among them.
+	#[cfg_attr(
+		feature = "observability",
+		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
+	)]
+	pub async fn clear_caches(&self) {
+		self.index_stores.clear_caches();
+		self.index_stores.evict_hnsw_indexes().await;
+		self.cache.evict_unpinned();
+		self.triggers.clear_epoch_catalog();
+	}
+
+	/// Bounds the three index caches to the given bytes, evicting what is over
+	/// each, as the `hnsw_cache_size`, `graph_resolve_cache_size` and
+	/// `fulltext_cache_size` settings bound them when the datastore is built
+	/// ([`IndexStores::resize_caches`]). What they hold is
+	/// [`IndexStores::cache_bytes`] of [`Self::index_store`].
+	pub fn resize_index_caches(
+		&self,
+		hnsw_cache_size: u64,
+		graph_resolve_cache_size: u64,
+		fulltext_cache_size: u64,
+	) {
+		self.index_stores.resize_caches(
+			hnsw_cache_size,
+			graph_resolve_cache_size,
+			fulltext_cache_size,
+		);
+	}
+
 	/// Set whether authentication is enabled for this Datastore.
 	pub fn with_auth_enabled(mut self, auth_enabled: bool) -> Self {
 		self.auth_enabled = auth_enabled;

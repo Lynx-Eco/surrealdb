@@ -229,4 +229,15 @@ impl EpochCatalog {
 	pub(crate) fn insert<T: Send + Sync + 'static>(&self, lookup: Lookup<'_>, value: Arc<T>) {
 		self.entries.insert(lookup.into(), value);
 	}
+
+	/// Drops every definition kept, of every epoch. A transaction then reads
+	/// each from the store, as for an epoch nothing was kept under.
+	pub(crate) fn clear(&self) {
+		self.entries.clear();
+	}
+
+	/// How many definitions are kept, across epochs.
+	pub(crate) fn len(&self) -> usize {
+		self.entries.len()
+	}
 }

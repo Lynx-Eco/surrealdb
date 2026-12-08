@@ -81,4 +81,18 @@ impl HnswIndexes {
 		self.0.write().await.remove(&key);
 		Ok(())
 	}
+
+	/// Removes every HNSW index from the registry, as [`Self::remove`] removes
+	/// one. A caller holding an index keeps it until it lets it go; the next
+	/// access of each index builds it again from persisted state.
+	pub(super) async fn clear(&self) {
+		let removed = std::mem::take(&mut *self.0.write().await);
+		drop(removed);
+	}
+
+	/// How many HNSW indexes the registry holds.
+	#[cfg(test)]
+	pub(super) async fn len(&self) -> usize {
+		self.0.read().await.len()
+	}
 }

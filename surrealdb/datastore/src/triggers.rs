@@ -561,6 +561,18 @@ impl CommitTriggers {
 		Self::default()
 	}
 
+	/// Drops the catalog definitions kept per catalog epoch
+	/// ([`crate::cache::epoch`]); transactions read them from the store again,
+	/// and keep them again, as they read them.
+	pub fn clear_epoch_catalog(&self) {
+		self.epoch_catalog.clear();
+	}
+
+	/// How many catalog definitions are kept per catalog epoch.
+	pub fn epoch_catalog_len(&self) -> usize {
+		self.epoch_catalog.len()
+	}
+
 	/// Count one commit that queued async events, after the commit.
 	pub fn async_event_queued(&self) {
 		self.async_events_queued.fetch_add(1, Ordering::Release);
