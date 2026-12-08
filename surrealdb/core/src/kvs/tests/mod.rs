@@ -15,6 +15,8 @@ mod caller_owned_transaction_test;
 #[cfg(feature = "kv-mem")]
 mod changefeed_gc_test;
 #[cfg(feature = "kv-mem")]
+mod clear_caches_test;
+#[cfg(feature = "kv-mem")]
 mod compatibility_test;
 #[cfg(feature = "kv-mem")]
 mod define_index_roundtrips_test;

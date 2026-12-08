@@ -402,15 +402,19 @@ const LOCAL_SLOTS: usize = 64;
 pub(crate) struct EpochCatalog {
 	/// Unique among the catalogs of this process, so that a thread's copies
 	/// are answered only through the catalog they were read through.
-	id: u64,
+	id: std::sync::atomic::AtomicU64,
 	entries: Cache<Key, Arc<dyn std::any::Any + Send + Sync>, UnitWeighter>,
+}
+
+fn next_catalog_id() -> u64 {
+	static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+	NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Default for EpochCatalog {
 	fn default() -> Self {
-		static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 		Self {
-			id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+			id: std::sync::atomic::AtomicU64::new(next_catalog_id()),
 			entries: Cache::with_weighter(CAPACITY, CAPACITY as u64, UnitWeighter),
 		}
 	}
@@ -452,13 +456,14 @@ impl EpochCatalog {
 		&self,
 		lookup: &Lookup<'_>,
 	) -> Option<Arc<T>> {
+		let id = self.id.load(std::sync::atomic::Ordering::Relaxed);
 		let slot = self.slot(lookup);
 		let held = LOCAL
 			.try_with(|local| {
 				let local = local.borrow();
 				local[slot]
 					.as_ref()
-					.filter(|copy| copy.catalog == self.id && lookup.equivalent(&copy.key))
+					.filter(|copy| copy.catalog == id && lookup.equivalent(&copy.key))
 					.and_then(|copy| Arc::clone(&copy.value).downcast::<T>().ok())
 			})
 			.ok()
@@ -471,12 +476,12 @@ impl EpochCatalog {
 			.try_with(|local| {
 				let mut local = local.borrow_mut();
 				let held = &mut local[slot];
-				if held.as_ref().is_some_and(|copy| copy.kept_over(self.id, lookup)) {
+				if held.as_ref().is_some_and(|copy| copy.kept_over(id, lookup)) {
 					return None;
 				}
 				let copy = Arc::new(T::clone(&shared));
 				*held = Some(LocalCopy {
-					catalog: self.id,
+					catalog: id,
 					key: (*lookup).into(),
 					value: Arc::clone(&copy) as Arc<dyn std::any::Any + Send + Sync>,
 				});
@@ -492,18 +497,40 @@ impl EpochCatalog {
 		self.entries.insert(lookup.into(), value);
 	}
 
+	/// Drops every definition kept, of every epoch. A transaction then reads
+	/// each from the store, as for an epoch nothing was kept under.
+	pub(crate) fn clear(&self) {
+		self.entries.clear();
+		// Invalidate the per-thread copies introduced in 4.1. Other threads
+		// reclaim their slots on reuse. Release this thread's copies now.
+		let old = self.id.swap(next_catalog_id(), std::sync::atomic::Ordering::Relaxed);
+		let _ = LOCAL.try_with(|local| {
+			for slot in local.borrow_mut().iter_mut() {
+				if slot.as_ref().is_some_and(|copy| copy.catalog == old) {
+					*slot = None;
+				}
+			}
+		});
+	}
+
+	/// How many definitions are kept, across epochs.
+	pub(crate) fn len(&self) -> usize {
+		self.entries.len()
+	}
+
 	/// Keep `value` for `lookup`, and answer this thread's next
 	/// [`Self::get_local`] of it with `value` itself, as a copy would be, so a
 	/// thread that read a definition from the store is answered the same
 	/// allocation until its epoch moves.
 	pub(crate) fn insert_local<T: Send + Sync + 'static>(&self, lookup: Lookup<'_>, value: Arc<T>) {
+		let id = self.id.load(std::sync::atomic::Ordering::Relaxed);
 		let slot = self.slot(&lookup);
 		let _ = LOCAL.try_with(|local| {
 			let mut local = local.borrow_mut();
 			let held = &mut local[slot];
-			if !held.as_ref().is_some_and(|copy| copy.kept_over(self.id, &lookup)) {
+			if !held.as_ref().is_some_and(|copy| copy.kept_over(id, &lookup)) {
 				*held = Some(LocalCopy {
-					catalog: self.id,
+					catalog: id,
 					key: lookup.into(),
 					value: Arc::clone(&value) as Arc<dyn std::any::Any + Send + Sync>,
 				});
@@ -516,7 +543,7 @@ impl EpochCatalog {
 	fn slot(&self, lookup: &Lookup<'_>) -> usize {
 		use std::hash::{Hash, Hasher};
 		let mut hasher = std::hash::DefaultHasher::new();
-		self.id.hash(&mut hasher);
+		self.id.load(std::sync::atomic::Ordering::Relaxed).hash(&mut hasher);
 		lookup.hash(&mut hasher);
 		(hasher.finish() as usize) % LOCAL_SLOTS
 	}
@@ -583,6 +610,8 @@ mod tests {
 		catalog.insert_local(Lookup::Namespace(1, "ns"), Arc::clone(&read));
 		let held = catalog.get_local::<String>(&Lookup::Namespace(1, "ns")).expect("kept");
 		assert!(Arc::ptr_eq(&held, &read));
+		catalog.clear();
+		assert!(catalog.get_local::<String>(&Lookup::Namespace(1, "ns")).is_none());
 	}
 
 	/// A copy is kept over a lookup of the same catalog at its epoch or an
