@@ -822,6 +822,9 @@ pub struct Transaction {
 	trigger_table_migration: AtomicBool,
 	/// Whether a commit of this transaction queued a reclaim entry.
 	trigger_reclaim: AtomicBool,
+	/// Whether a commit of this transaction writes change-feed entries
+	/// ([`CommitTriggers::changefeed_commits`]).
+	trigger_changefeed_commit: AtomicBool,
 	/// The keys of the table migration requests this transaction wrote, which no other
 	/// transaction sees until it commits ([`Self::hold_table_for_removal`]).
 	migration_requests_made: parking_lot::Mutex<Vec<Vec<u8>>>,
@@ -2598,6 +2601,7 @@ impl Transaction {
 			trigger_graph_fold: AtomicBool::new(false),
 			trigger_table_migration: AtomicBool::new(false),
 			trigger_reclaim: AtomicBool::new(false),
+			trigger_changefeed_commit: AtomicBool::new(false),
 			migration_requests_made: parking_lot::Mutex::default(),
 			live_bucket: crate::triggers::NO_LIVE_BUCKET,
 			live_write_epoch: AtomicU64::new(NO_LIVE_EPOCH),
@@ -3705,6 +3709,11 @@ impl Transaction {
 		}
 		self.discard_rollback_actions().await;
 		self.run_commit_actions().await;
+		if self.trigger_changefeed_commit.load(Ordering::Relaxed) {
+			// Counted after the storage commit returned, so its feed entries are
+			// visible to a reader the count wakes.
+			self.triggers.changefeed_committed();
+		}
 		if self.trigger_async_event.load(Ordering::Relaxed) {
 			// Notify after commit so queued events are visible to workers.
 			self.triggers.async_event_queued();
@@ -11081,6 +11090,7 @@ impl Transaction {
 			trigger_graph_fold: AtomicBool::new(false),
 			trigger_table_migration: AtomicBool::new(false),
 			trigger_reclaim: AtomicBool::new(false),
+			trigger_changefeed_commit: AtomicBool::new(false),
 			migration_requests_made: parking_lot::Mutex::default(),
 			live_bucket: crate::triggers::NO_LIVE_BUCKET,
 			live_write_epoch: AtomicU64::new(NO_LIVE_EPOCH),
@@ -12895,6 +12905,10 @@ impl Transaction {
 		// Nothing buffered in either keyspace -> nothing to do.
 		if cf_changes.is_empty() && lqe_changes.is_empty() {
 			return Ok(());
+		}
+		// A successful commit then counts as one that wrote the feed.
+		if !cf_changes.is_empty() {
+			self.trigger_changefeed_commit.store(true, Ordering::Relaxed);
 		}
 		// LYNX PATCH (sync-plan D3): reserve a stamp from the same oracle in the
 		// set of change-feed commits under way BEFORE minting this commit's

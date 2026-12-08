@@ -13,6 +13,8 @@ mod blocking_rebuild_index_test;
 #[cfg(feature = "kv-mem")]
 mod caller_owned_transaction_test;
 #[cfg(feature = "kv-mem")]
+mod changefeed_commit_count_test;
+#[cfg(feature = "kv-mem")]
 mod changefeed_gc_test;
 #[cfg(feature = "kv-mem")]
 mod changefeed_reservation_test;

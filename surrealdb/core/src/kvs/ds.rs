@@ -2526,6 +2526,25 @@ impl Datastore {
 		self.triggers.clear_epoch_catalog();
 	}
 
+	/// How many commits through this datastore have written change-feed
+	/// entries ([`CommitTriggers::changefeed_commits`]): it moves once each
+	/// such commit's storage commit has returned successfully.
+	pub fn changefeed_commits(&self) -> u64 {
+		self.triggers.changefeed_commits()
+	}
+
+	/// Waits until [`Self::changefeed_commits`] differs from `seen`, and
+	/// returns it ([`CommitTriggers::changefeed_committed_after`]). A reader of
+	/// the change feed waits here with the count it last returned, so it reads
+	/// after each local commit to the feed instead of on a timer alone.
+	#[cfg_attr(
+		feature = "observability",
+		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
+	)]
+	pub async fn changefeed_committed_after(&self, seen: u64) -> u64 {
+		self.triggers.changefeed_committed_after(seen).await
+	}
+
 	/// Bounds the three index caches to the given bytes, evicting what is over
 	/// each, as the `hnsw_cache_size`, `graph_resolve_cache_size` and
 	/// `fulltext_cache_size` settings bound them when the datastore is built
