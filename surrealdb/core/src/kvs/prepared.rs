@@ -48,6 +48,11 @@ impl Default for PreparedTexts {
 }
 
 impl PreparedTexts {
+	/// Release the plans that can hold a previously served compiled unit.
+	pub(crate) fn clear(&self) {
+		self.cache.clear();
+	}
+
 	/// The statements of `text`, if it was parsed under `capabilities` and kept.
 	pub(crate) fn get(
 		&self,
