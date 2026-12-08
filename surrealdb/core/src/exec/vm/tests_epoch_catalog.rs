@@ -765,3 +765,76 @@ async fn a_writer_that_changed_a_field_reads_its_own_catalog_for_its_gate_and_pu
 	assert!(!purge_gate(&reader).await, "nothing the writer wrote is served");
 	reader.cancel().await.expect("cancelled");
 }
+
+const MANY_TABLES: &str = "
+	DEFINE TABLE person SCHEMAFULL;
+	DEFINE FIELD name ON person TYPE string;
+	DEFINE TABLE plain SCHEMAFULL;
+	DEFINE FIELD a ON plain TYPE string;
+	DEFINE FIELD b ON plain TYPE option<int> DEFAULT 1;
+	DEFINE TABLE refd SCHEMALESS;
+	DEFINE FIELD target ON refd TYPE record<person> REFERENCE;
+	DEFINE FIELD note ON refd TYPE option<string>;
+";
+
+async fn ids(
+	txn: &crate::kvs::Transaction,
+) -> (crate::catalog::NamespaceId, crate::catalog::DatabaseId) {
+	let ns = txn.get_ns_by_name("test", None).await.expect("read").expect("defined").namespace_id;
+	let db =
+		txn.get_db_by_name("test", "test", None).await.expect("read").expect("defined").database_id;
+	(ns, db)
+}
+
+/// The read of a database's `REFERENCE` fields compiles the fields of the tables that declare one,
+/// and no other table's: every delete plans with it, and compiling the schema of every table there
+/// kept every table's compiled fields under the catalog epoch.
+#[tokio::test]
+async fn the_reference_read_compiles_only_the_tables_that_declare_one() {
+	let db = TestDb::quiescent(MANY_TABLES, false).await;
+	let ds = db.datastore();
+	let (person, plain, refd) =
+		(TableName::from("person"), TableName::from("plain"), TableName::from("refd"));
+
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	let read = reader.reference_fields(ns, db_id, None).await.expect("read");
+	assert!(!reader.holds_fields_for_test(ns, db_id, &plain), "no field of `plain` is compiled");
+	assert!(!reader.holds_fields_for_test(ns, db_id, &person), "no field of `person` is compiled");
+	assert!(
+		!reader.holds_fields_for_test(ns, db_id, &refd),
+		"the whole list of `refd` is not kept"
+	);
+	assert_eq!(read.tables.len(), 1, "one table declares a reference");
+	let (table, fields) = &read.tables[0];
+	assert_eq!(*table, refd);
+	let all = reader.all_tb_fields(ns, db_id, &refd, None).await.expect("read");
+	let declared: Vec<_> = all.iter().filter(|field| field.reference.is_some()).cloned().collect();
+	assert_eq!(**fields, *declared, "the same definitions as the filtered list");
+	assert_eq!(fields.len(), 1);
+	reader.cancel().await.expect("cancelled");
+
+	// A list already held is filtered, not compiled again.
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let read = reader.reference_fields(ns, db_id, None).await.expect("read");
+	assert_eq!(*read.tables[0].1, *declared);
+	reader.cancel().await.expect("cancelled");
+}
+
+/// A delete compiles the fields of the tables its plan reads, and not the schema of every table of
+/// the database.
+#[tokio::test]
+async fn a_delete_compiles_no_field_of_a_table_it_does_not_touch() {
+	let db = TestDb::quiescent(MANY_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let plain = TableName::from("plain");
+	run(ds, &owner, "CREATE person:1 SET name = 'ann'").await;
+	run(ds, &owner, "DELETE person:1").await;
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	assert!(
+		!reader.holds_fields_for_test(ns, db_id, &plain),
+		"the delete kept no compiled field of `plain` for the epoch"
+	);
+	reader.cancel().await.expect("cancelled");
+}
