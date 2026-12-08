@@ -5,8 +5,20 @@
 //! same namespaces, databases and tables, each in the same state: every commit
 //! that writes one of their definitions moves the epoch. A definition one such
 //! transaction read is therefore the definition every other one would read,
-//! and is kept here under the epoch it was read in. An entry of an earlier
-//! epoch is never answered; it stays until the cache's capacity evicts it.
+//! and is kept here under the epoch it was read in.
+//!
+//! An entry of an earlier epoch is never answered again: a transaction asks
+//! for one only under the epoch it names, and it names an epoch only while that
+//! epoch is the datastore's settled count of catalog commits, which never goes
+//! back. So the first entry kept under a newer epoch drops every entry of the
+//! older ones at once, and an entry offered under an epoch older than the newest
+//! kept is not kept. A transaction still running under an older epoch reads no
+//! entry at all (its epoch is no longer the settled one), and what it already
+//! took from the cache it holds by its own `Arc`, so nothing it needs is lost.
+//! The same holds for the build epoch of the entries that name one. An entry
+//! of an older epoch can still be kept by a transaction that asked for its
+//! epoch just before a newer entry was kept; it is never answered, and goes
+//! with the next newer epoch or the cache's capacity.
 //!
 //! Only definitions that exist are kept: a lookup that finds nothing reads the
 //! store each time. A listing is kept whole, empty or not, since an empty one
@@ -80,6 +92,7 @@
 //! and counts, and a write of a field marks it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use quick_cache::sync::Cache;
 use quick_cache::{Equivalent, UnitWeighter};
@@ -114,6 +127,34 @@ enum Key {
 	FunctionMemo(u64, NamespaceId, DatabaseId, u64, String),
 	// LYNX PATCH (t_f293ff7b1907): a value derived from a database's catalog alone.
 	Derived(u64, NamespaceId, DatabaseId, &'static str),
+}
+
+impl Key {
+	/// The catalog epoch the entry was read under, and the build epoch where it
+	/// names one.
+	fn epochs(&self) -> (u64, Option<u64>) {
+		match self {
+			Self::Namespace(e, ..)
+			| Self::Database(e, ..)
+			| Self::Table(e, ..)
+			| Self::Version(e, ..)
+			| Self::Layouts(e, ..)
+			| Self::TableById(e, ..)
+			| Self::Tables(e, ..)
+			| Self::Events(e, ..)
+			| Self::Fields(e, ..)
+			| Self::Views(e, ..)
+			| Self::CatalogState(e, ..)
+			| Self::ReferenceTargets(e, ..)
+			| Self::Function(e, ..)
+			| Self::FunctionSnapshot(e, ..)
+			| Self::Param(e, ..)
+			| Self::ObjectVersion(e, ..)
+			| Self::FunctionMemo(e, ..)
+			| Self::Derived(e, ..) => (*e, None),
+			Self::OnlineIndex(e, b, ..) | Self::IndexShapes(e, b, ..) => (*e, Some(*b)),
+		}
+	}
 }
 
 /// A borrowed [`Key`].
@@ -154,37 +195,10 @@ pub(crate) enum Lookup<'a> {
 	Derived(u64, NamespaceId, DatabaseId, &'static str),
 }
 
-impl Key {
-	/// The catalog epoch this key is kept under.
-	fn epoch(&self) -> u64 {
-		match self {
-			Self::Namespace(e, ..)
-			| Self::Database(e, ..)
-			| Self::Table(e, ..)
-			| Self::Version(e, ..)
-			| Self::Layouts(e, ..)
-			| Self::TableById(e, ..)
-			| Self::Tables(e, ..)
-			| Self::Events(e, ..)
-			| Self::Fields(e, ..)
-			| Self::Views(e, ..)
-			| Self::OnlineIndex(e, ..)
-			| Self::IndexShapes(e, ..)
-			| Self::CatalogState(e, ..)
-			| Self::ReferenceTargets(e, ..)
-			| Self::Function(e, ..)
-			| Self::FunctionSnapshot(e, ..)
-			| Self::Param(e, ..)
-			| Self::ObjectVersion(e, ..)
-			| Self::FunctionMemo(e, ..)
-			| Self::Derived(e, ..) => *e,
-		}
-	}
-}
-
 impl Lookup<'_> {
-	/// The catalog epoch this lookup is answered under.
-	fn epoch(&self) -> u64 {
+	/// The catalog epoch the lookup names, and the build epoch where it names
+	/// one.
+	fn epochs(&self) -> (u64, Option<u64>) {
 		match self {
 			Self::Namespace(e, ..)
 			| Self::Database(e, ..)
@@ -196,8 +210,6 @@ impl Lookup<'_> {
 			| Self::Events(e, ..)
 			| Self::Fields(e, ..)
 			| Self::Views(e, ..)
-			| Self::OnlineIndex(e, ..)
-			| Self::IndexShapes(e, ..)
 			| Self::CatalogState(e, ..)
 			| Self::ReferenceTargets(e, ..)
 			| Self::Function(e, ..)
@@ -205,7 +217,8 @@ impl Lookup<'_> {
 			| Self::Param(e, ..)
 			| Self::ObjectVersion(e, ..)
 			| Self::FunctionMemo(e, ..)
-			| Self::Derived(e, ..) => *e,
+			| Self::Derived(e, ..) => (*e, None),
+			Self::OnlineIndex(e, b, ..) | Self::IndexShapes(e, b, ..) => (*e, Some(*b)),
 		}
 	}
 }
@@ -404,6 +417,10 @@ pub(crate) struct EpochCatalog {
 	/// are answered only through the catalog they were read through.
 	id: std::sync::atomic::AtomicU64,
 	entries: Cache<Key, Arc<dyn std::any::Any + Send + Sync>, UnitWeighter>,
+	/// The newest catalog epoch an entry was kept under.
+	newest_catalog: AtomicU64,
+	/// The newest build epoch an entry was kept under.
+	newest_build: AtomicU64,
 }
 
 fn next_catalog_id() -> u64 {
@@ -416,6 +433,8 @@ impl Default for EpochCatalog {
 		Self {
 			id: std::sync::atomic::AtomicU64::new(next_catalog_id()),
 			entries: Cache::with_weighter(CAPACITY, CAPACITY as u64, UnitWeighter),
+			newest_catalog: AtomicU64::new(0),
+			newest_build: AtomicU64::new(0),
 		}
 	}
 }
@@ -439,7 +458,7 @@ impl LocalCopy {
 	/// move forward, so a copy is displaced at most once by each later epoch,
 	/// whatever order lookups of earlier epochs arrive in.
 	fn kept_over(&self, catalog: u64, lookup: &Lookup<'_>) -> bool {
-		self.catalog == catalog && self.key.epoch() >= lookup.epoch()
+		self.catalog == catalog && self.key.epochs().0 >= lookup.epochs().0
 	}
 }
 
@@ -492,9 +511,36 @@ impl EpochCatalog {
 		Some(copied.unwrap_or(shared))
 	}
 
-	/// Keep `value` for `lookup`.
+	/// Keep `value` for `lookup`, unless `lookup` names an epoch older than one
+	/// an entry is already kept under. The first entry kept under a newer
+	/// catalog or build epoch drops every entry of an older one first (see the
+	/// module).
 	pub(crate) fn insert<T: Send + Sync + 'static>(&self, lookup: Lookup<'_>, value: Arc<T>) {
-		self.entries.insert(lookup.into(), value);
+		let (catalog, build) = lookup.epochs();
+		let kept_catalog = self.newest_catalog.fetch_max(catalog, Ordering::AcqRel);
+		let kept_build = build.map(|build| self.newest_build.fetch_max(build, Ordering::AcqRel));
+		let newer = catalog > kept_catalog
+			|| matches!((build, kept_build), (Some(build), Some(kept)) if build > kept);
+		if newer {
+			self.drop_older_than(
+				self.newest_catalog.load(Ordering::Acquire),
+				self.newest_build.load(Ordering::Acquire),
+			);
+		}
+		let older = catalog < kept_catalog
+			|| matches!((build, kept_build), (Some(build), Some(kept)) if build < kept);
+		if !older {
+			self.entries.insert(lookup.into(), value);
+		}
+	}
+
+	/// Drops every entry kept under a catalog epoch older than `catalog`, or
+	/// under a build epoch older than `build`.
+	fn drop_older_than(&self, catalog: u64, build: u64) {
+		self.entries.retain(|key, _| {
+			let (key_catalog, key_build) = key.epochs();
+			key_catalog >= catalog && key_build.is_none_or(|key_build| key_build >= build)
+		});
 	}
 
 	/// Drops every definition kept, of every epoch. A transaction then reads
@@ -536,7 +582,7 @@ impl EpochCatalog {
 				});
 			}
 		});
-		self.entries.insert(lookup.into(), value);
+		self.insert(lookup, value);
 	}
 
 	/// The slot of this thread's copies `lookup` of this catalog is kept in.
@@ -550,7 +596,7 @@ impl EpochCatalog {
 }
 
 #[cfg(test)]
-mod tests {
+mod local_tests {
 	use std::sync::Arc;
 
 	use super::{EpochCatalog, Lookup};
@@ -627,5 +673,64 @@ mod tests {
 		assert!(copy.kept_over(7, &Lookup::Namespace(4, "ns")));
 		assert!(!copy.kept_over(7, &Lookup::Namespace(6, "ns")));
 		assert!(!copy.kept_over(8, &Lookup::Namespace(5, "ns")));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The first entry kept under a newer catalog epoch drops every entry of an older one, and an
+	/// entry offered under an older epoch than the newest kept is not kept: neither can be answered
+	/// again, and kept they held an older copy of the catalog until the capacity evicted it.
+	#[test]
+	fn a_newer_catalog_epoch_drops_the_older_entries() {
+		let catalog = EpochCatalog::default();
+		let (ns, db, tb) = (NamespaceId(1), DatabaseId(1), TableName::from("person"));
+		catalog.insert(Lookup::Fields(1, ns, db, &tb), Arc::new(1_u32));
+		catalog.insert(Lookup::Tables(1, ns, db), Arc::new(2_u32));
+		assert_eq!(catalog.len(), 2);
+		catalog.insert(Lookup::Fields(2, ns, db, &tb), Arc::new(3_u32));
+		assert_eq!(catalog.len(), 1, "the entries of epoch 1 are dropped");
+		assert_eq!(catalog.get::<u32>(&Lookup::Fields(2, ns, db, &tb)).as_deref(), Some(&3));
+		assert!(catalog.get::<u32>(&Lookup::Fields(1, ns, db, &tb)).is_none());
+		catalog.insert(Lookup::Tables(1, ns, db), Arc::new(4_u32));
+		assert_eq!(catalog.len(), 1, "an entry of an older epoch is not kept");
+		assert!(catalog.get::<u32>(&Lookup::Tables(1, ns, db)).is_none());
+	}
+
+	/// A newer build epoch drops the entries of older build epochs, and leaves the entries that
+	/// name no build epoch.
+	#[test]
+	fn a_newer_build_epoch_drops_the_older_index_entries_only() {
+		let catalog = EpochCatalog::default();
+		let (ns, db, tb, ix) =
+			(NamespaceId(1), DatabaseId(1), TableName::from("person"), IndexId(7));
+		catalog.insert(Lookup::Fields(3, ns, db, &tb), Arc::new(1_u32));
+		catalog.insert(Lookup::OnlineIndex(3, 5, ns, db, &tb, ix), Arc::new(()));
+		catalog.insert(Lookup::OnlineIndex(3, 6, ns, db, &tb, ix), Arc::new(()));
+		assert!(catalog.get::<()>(&Lookup::OnlineIndex(3, 5, ns, db, &tb, ix)).is_none());
+		assert!(catalog.get::<()>(&Lookup::OnlineIndex(3, 6, ns, db, &tb, ix)).is_some());
+		assert!(
+			catalog.get::<u32>(&Lookup::Fields(3, ns, db, &tb)).is_some(),
+			"an entry that names no build epoch stays"
+		);
+		catalog.insert(Lookup::IndexShapes(3, 5, ns, db, &tb, ix), Arc::new(2_u32));
+		assert!(
+			catalog.get::<u32>(&Lookup::IndexShapes(3, 5, ns, db, &tb, ix)).is_none(),
+			"an entry of an older build epoch is not kept"
+		);
+	}
+
+	/// What a reader took from the cache stays its own when a newer epoch drops the entry.
+	#[test]
+	fn a_dropped_entry_stays_with_its_reader() {
+		let catalog = EpochCatalog::default();
+		let (ns, db) = (NamespaceId(1), DatabaseId(1));
+		catalog.insert(Lookup::Tables(1, ns, db), Arc::new(String::from("one")));
+		let held = catalog.get::<String>(&Lookup::Tables(1, ns, db)).expect("kept");
+		catalog.insert(Lookup::Tables(2, ns, db), Arc::new(String::from("two")));
+		assert!(catalog.get::<String>(&Lookup::Tables(1, ns, db)).is_none());
+		assert_eq!(*held, "one");
 	}
 }
