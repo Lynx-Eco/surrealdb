@@ -7573,9 +7573,7 @@ impl Transaction {
 				}
 				continue;
 			}
-			let fields = self.tb_fields_unnoted(ns, db, table).await?;
-			let declared: Arc<[catalog::FieldDefinition]> =
-				fields.iter().filter(|field| field.reference.is_some()).cloned().collect();
+			let declared = self.tb_reference_fields_unnoted(ns, db, table).await?;
 			if !declared.is_empty() {
 				tables.push((table.clone(), declared));
 			}
@@ -7668,6 +7666,69 @@ impl Transaction {
 			&Arc::new(Arc::clone(&val)),
 		);
 		Ok(val)
+	}
+
+	/// The `REFERENCE` fields of `tb`, as [`Self::tb_fields_unnoted`] lists
+	/// them, with no read noted and none of the table's other fields compiled.
+	///
+	/// A field list this transaction or its catalog epoch already holds is
+	/// filtered. Otherwise the table's stored definitions are read, only those
+	/// that carry a reference are compiled, and nothing is kept: a read of a
+	/// database's reference fields compiles the fields of the tables that
+	/// declare one, not the schema of every table. The definitions derived from
+	/// the components of a record id carry no reference, so the stored
+	/// definitions hold every reference field of the table.
+	async fn tb_reference_fields_unnoted(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+	) -> Result<Arc<[catalog::FieldDefinition]>> {
+		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
+		let held = match self.cache.get(&qey) {
+			Some(val) => Some(val.try_into_fds()?),
+			None => self.epoch_catalog().and_then(|(epoch, shared)| {
+				shared
+					.get::<Arc<[catalog::FieldDefinition]>>(&crate::cache::epoch::Lookup::Fields(
+						epoch, ns, db, tb,
+					))
+					.map(|held| Arc::clone(&*held))
+			}),
+		};
+		if let Some(fields) = held {
+			return Ok(fields.iter().filter(|field| field.reference.is_some()).cloned().collect());
+		}
+		let range = FieldPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), None).await?;
+		let stored: Arc<[catalog::StoredFieldDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		stored
+			.iter()
+			.filter(|field| field.reference.is_some())
+			.map(catalog::FieldDefinition::from_stored)
+			.collect()
+	}
+
+	/// Whether this transaction, or the catalog epoch it names, holds the
+	/// compiled field list of `tb`. Tests read it to assert that a path
+	/// compiled no table it had no need of.
+	#[cfg(any(test, feature = "test-hooks"))]
+	#[doc(hidden)]
+	pub fn holds_fields_for_test(&self, ns: NamespaceId, db: DatabaseId, tb: &TableName) -> bool {
+		self.cache.get(&cache::tx::Lookup::Fds(ns, db, tb.as_str())).is_some()
+			|| self.catalog_epoch().is_some_and(|epoch| {
+				self.triggers
+					.epoch_catalog
+					.get::<Arc<[catalog::FieldDefinition]>>(&crate::cache::epoch::Lookup::Fields(
+						epoch, ns, db, tb,
+					))
+					.is_some()
+			})
 	}
 
 	/// Answer this transaction's later reads of `tb`'s definition, fields and
