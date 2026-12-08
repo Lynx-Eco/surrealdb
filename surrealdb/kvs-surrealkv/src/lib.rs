@@ -326,8 +326,8 @@ impl Datastore {
 	/// Open a new database
 	#[cfg(not(target_family = "wasm"))]
 	pub async fn new(path: &str, config: SurrealKvConfig) -> Result<Datastore> {
-		// Create the shared blocking threadpool (idempotent)
-		surrealdb_kvs::threadpool::initialise();
+		// Create the shared blocking threadpool, at the size asked for (idempotent)
+		surrealdb_kvs::threadpool::initialise_with(config.threadpool_size);
 		// Configure custom options and set the data storage directory. The active WAL segment
 		// keeps zeros written ahead of its end, so a commit's fsync writes its bytes without
 		// committing a new size of the file, which on ext4 and XFS is most of what it costs.
