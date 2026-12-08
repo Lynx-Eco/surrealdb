@@ -687,7 +687,6 @@ impl Builder {
 		builder: Box<dyn TransactionBuilder>,
 		buckets: BucketsManager,
 	) -> Result<Arc<Datastore>> {
-		let triggers = Arc::new(surrealdb_datastore::triggers::CommitTriggers::new());
 		// Read before `self` is partially moved below.
 		let maintenance = self.maintenance;
 		let startup = self.startup;
@@ -714,6 +713,10 @@ impl Builder {
 			None => FeatureLevelSetting::Unset,
 		};
 		let config = Arc::new(runtime_config);
+		let triggers =
+			Arc::new(surrealdb_datastore::triggers::CommitTriggers::with_epoch_catalog_bytes(
+				config.datastore.catalog_cache_bytes,
+			));
 		// One cell per store, attached before the factory is cloned into the index
 		// builder and the sequences, so that every transaction shares it.
 		let tf = TransactionFactory::new(

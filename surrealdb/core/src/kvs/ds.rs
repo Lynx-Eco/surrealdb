@@ -2518,7 +2518,7 @@ impl Datastore {
 	/// for an HNSW index a load of its graph. A query or write under way keeps
 	/// what it already holds. Not among them: the storage engine's block cache,
 	/// the DiskANN graph cache, and the bounds of the caches, which stay as they
-	/// are ([`Self::resize_index_caches`]).
+	/// are ([`Self::resize_index_caches`], [`Self::resize_catalog_cache`]).
 	#[cfg_attr(
 		feature = "observability",
 		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
@@ -2530,6 +2530,30 @@ impl Datastore {
 		self.triggers.clear_epoch_catalog();
 		self.compiled_units.clear();
 		self.edge_compiled_units.clear();
+	}
+
+	/// Bounds the catalog definitions kept per catalog epoch to `bytes` of
+	/// estimated weight, evicting what is over it, as the `catalog_cache_bytes`
+	/// setting bounds them when the datastore is built, and answers `true`. A
+	/// datastore built without that setting bounds them to 4096 definitions,
+	/// whatever they weigh: it answers `false` and changes nothing.
+	///
+	/// The weight of a definition is an estimate of the memory it holds once
+	/// compiled (a field about 1.8 KB, an event 2 KB, a table 640 bytes, and
+	/// 256 bytes for each entry besides), fixed when it is kept. The cache is
+	/// split into shards when it is built, one per 512 KiB of the setting and at
+	/// most 16, each holding its share of the bound: a definition, or a listing
+	/// of a database's tables, heavier than about one shard's share is not kept
+	/// and is read from the store each time.
+	pub fn resize_catalog_cache(&self, bytes: u64) -> bool {
+		self.triggers.resize_epoch_catalog(bytes)
+	}
+
+	/// The estimated bytes of the catalog definitions kept per catalog epoch,
+	/// where the `catalog_cache_bytes` setting bounds them in bytes
+	/// ([`Self::resize_catalog_cache`]); `None` where they are bounded by count.
+	pub fn catalog_cache_bytes(&self) -> Option<u64> {
+		self.triggers.epoch_catalog_bytes()
 	}
 
 	/// How many keys the node keeps compiled units for, for client queries and

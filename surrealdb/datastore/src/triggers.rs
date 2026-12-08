@@ -567,6 +567,17 @@ impl CommitTriggers {
 		Self::default()
 	}
 
+	/// Triggers whose catalog definitions kept per catalog epoch
+	/// ([`crate::cache::epoch`]) are bounded to `bytes` of estimated weight, or,
+	/// where it is `None`, to 4096 definitions, as [`Self::new`] bounds them.
+	/// Only a bound in bytes can be moved later ([`Self::resize_epoch_catalog`]).
+	pub fn with_epoch_catalog_bytes(bytes: Option<u64>) -> Self {
+		Self {
+			epoch_catalog: crate::cache::epoch::EpochCatalog::bounded(bytes),
+			..Self::default()
+		}
+	}
+
 	/// Count one commit through this datastore that wrote change-feed
 	/// entries, once its storage commit has returned successfully, and wake
 	/// every task waiting in [`Self::changefeed_committed_after`]. Never waits:
@@ -622,6 +633,21 @@ impl CommitTriggers {
 	/// How many catalog definitions are kept per catalog epoch.
 	pub fn epoch_catalog_len(&self) -> usize {
 		self.epoch_catalog.len()
+	}
+
+	/// The estimated bytes of the catalog definitions kept per catalog epoch,
+	/// where they are bounded in bytes ([`Self::with_epoch_catalog_bytes`]);
+	/// `None` where they are bounded by count.
+	pub fn epoch_catalog_bytes(&self) -> Option<u64> {
+		self.epoch_catalog.in_bytes().then(|| self.epoch_catalog.weight())
+	}
+
+	/// Bounds the catalog definitions kept per catalog epoch to `bytes` of
+	/// estimated weight, evicting what is over it, and answers `true`, where
+	/// they are bounded in bytes; answers `false` and changes nothing where they
+	/// are bounded by count.
+	pub fn resize_epoch_catalog(&self, bytes: u64) -> bool {
+		self.epoch_catalog.resize(bytes)
 	}
 
 	/// Count one commit that queued async events, after the commit.
