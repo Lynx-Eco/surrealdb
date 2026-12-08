@@ -70,6 +70,24 @@ pub fn is_refused_local_let_name(name: &str) -> bool {
 
 /// Default capacity for the bounded channel used to deliver live-query
 /// notifications from the datastore to subscribers.
+///
+/// The channel is made by whoever builds the datastore
+/// (`async_channel::bounded`, handed in with `Builder::with_notify`), so its
+/// capacity is that caller's choice; this is the size the server and the SDK's
+/// embedded engines choose. A bounded channel allocates and writes every slot
+/// when it is made (about 160 bytes a slot for a notification: 2.3 MiB at this
+/// size), whether or not a live query is ever defined.
+///
+/// A full channel holds up no writer. A commit queues its notifications on the
+/// datastore's per-node delivery queue, which is unbounded and never waits;
+/// that queue's task sends them into this channel one at a time, in commit
+/// order, and waits while the channel is full. So a burst larger than the
+/// capacity is held in the delivery queue, in memory, until the receiver drains
+/// the channel, and nothing is dropped while the receiver is open. A smaller
+/// capacity costs no notification, only the memory a burst holds in the queue
+/// instead; any capacity of 1 or more is correct (0 panics in
+/// `async_channel::bounded`), and one in the hundreds keeps the receiver's
+/// batches as full as it drains them.
 pub const NOTIFICATIONS_CHANNEL_SIZE: usize = 15_000;
 
 /// Parse an allowlist configuration string into a list of paths.

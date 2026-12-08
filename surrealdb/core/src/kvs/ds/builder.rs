@@ -418,7 +418,15 @@ impl Builder {
 		self
 	}
 
-	/// Adds a channel for receiving notifications from this datastore
+	/// Adds a channel for receiving notifications from this datastore.
+	///
+	/// The channel's capacity is the caller's: the datastore never waits on it
+	/// in a commit. Notifications are queued, in commit order, on an unbounded
+	/// queue per node, and a task sends them into `channel`, waiting while it is
+	/// full; a burst over the capacity waits in that queue. A bounded channel
+	/// allocates its slots when it is made
+	/// ([`NOTIFICATIONS_CHANNEL_SIZE`](surrealdb_cnf::NOTIFICATIONS_CHANNEL_SIZE)
+	/// is the size the server picks).
 	pub fn with_notify(mut self, channel: Sender<PublicNotification>) -> Self {
 		self.notify_channel = Some(channel);
 		self
