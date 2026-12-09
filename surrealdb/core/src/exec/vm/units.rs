@@ -429,7 +429,10 @@ impl ContextDeps {
 					let _ = view.visit_clauses(&mut names);
 				}
 			}
-			for field in txn.all_tb_fields(*ns, *db, tb, None).await.ok()?.iter() {
+			// Read fields and events without keeping what is compiled. The reads a compilation
+			// records can name every table of the database (the speculation's walk notes each),
+			// and only the names the clauses hold are wanted here.
+			for field in txn.all_tb_fields_unkept(*ns, *db, tb).await.ok()?.iter() {
 				for expr in [&field.value, &field.assert, &field.computed].into_iter().flatten() {
 					let _ = expr.visit(&mut names);
 				}
@@ -447,7 +450,7 @@ impl ContextDeps {
 					let _ = permission.visit(&mut names);
 				}
 			}
-			for event in txn.all_tb_events(*ns, *db, tb, None).await.ok()?.iter() {
+			for event in txn.all_tb_events_unkept(*ns, *db, tb).await.ok()?.iter() {
 				let _ = event.when.visit(&mut names);
 				for expr in &event.then {
 					let _ = expr.visit(&mut names);
