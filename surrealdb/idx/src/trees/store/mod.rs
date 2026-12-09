@@ -29,6 +29,18 @@ use crate::trees::store::segmenter::Segmenters;
 #[derive(Clone)]
 pub struct IndexStores(Arc<Inner>);
 
+/// The bytes the index caches of an [`IndexStores`] hold, as their weighers
+/// count them ([`IndexStores::cache_bytes`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IndexCacheBytes {
+	/// The HNSW vector and document cache (`hnsw_cache_size`).
+	pub hnsw: u64,
+	/// The graph resolve cache (`graph_resolve_cache_size`).
+	pub graph_resolve: u64,
+	/// The full-text cache (`fulltext_cache_size`).
+	pub fulltext: u64,
+}
+
 struct Inner {
 	#[cfg(diskann)]
 	diskann_indexes: DiskAnnIndexes,
@@ -232,6 +244,54 @@ impl IndexStores {
 		Ok(())
 	}
 
+	/// Drops every entry of the three index caches this store holds: the HNSW
+	/// vector and document cache, the full-text cache and the graph resolve
+	/// cache. Each is a cache of what the store holds, so the next read of an
+	/// entry reads the store; an entry being filled while this runs may land.
+	/// The HNSW graphs loaded in memory are left; see
+	/// [`Self::evict_hnsw_indexes`].
+	pub fn clear_caches(&self) {
+		self.0.vector_cache.clear();
+		self.0.fulltext.clear();
+		self.0.adjacency_resolve.clear();
+	}
+
+	/// Bounds each of the three index caches to the given bytes, evicting what
+	/// is over it, as the `hnsw_cache_size`, `graph_resolve_cache_size` and
+	/// `fulltext_cache_size` settings bound them at open. A full-text cache
+	/// opened with a size of zero stays disabled. See
+	/// [`crate::ft::cache::FullTextCache::set_capacity`] for a full-text bound
+	/// far below the one it was opened with.
+	pub fn resize_caches(
+		&self,
+		hnsw_cache_size: u64,
+		graph_resolve_cache_size: u64,
+		fulltext_cache_size: u64,
+	) {
+		self.0.vector_cache.set_capacity(hnsw_cache_size);
+		self.0.adjacency_resolve.set_capacity(graph_resolve_cache_size);
+		self.0.fulltext.set_capacity(fulltext_cache_size);
+	}
+
+	/// The bytes each of the three index caches holds now, as its weigher
+	/// counts them.
+	pub fn cache_bytes(&self) -> IndexCacheBytes {
+		IndexCacheBytes {
+			hnsw: self.0.vector_cache.weight(),
+			graph_resolve: self.0.adjacency_resolve.weight(),
+			fulltext: self.0.fulltext.weight(),
+		}
+	}
+
+	/// Drops every HNSW graph loaded in memory, as [`Self::remove_hnsw_index`]
+	/// drops one, and the HNSW cache with them. A query or write under way keeps
+	/// the graph it holds until it ends; the next access of each index loads it
+	/// again from persisted state, which costs a read of the whole graph.
+	pub async fn evict_hnsw_indexes(&self) {
+		self.0.hnsw_indexes.clear().await;
+		self.0.vector_cache.clear();
+	}
+
 	pub fn segmenters(&self) -> &Segmenters {
 		&self.0.segmenters
 	}
@@ -249,7 +309,36 @@ impl IndexStores {
 mod tests {
 	use std::sync::Arc;
 
-	use super::IndexStores;
+	use super::{IndexCacheBytes, IndexStores};
+	use crate::catalog::{DatabaseId, NamespaceId, TableId};
+	use crate::ft::cache::{StoredDocument, TermScope};
+	use crate::val::RecordIdKey;
+
+	/// The store's index caches are cleared and resized through it, and report
+	/// what they hold.
+	#[tokio::test]
+	async fn the_index_caches_clear_and_resize_through_the_store() {
+		let stores = IndexStores::new(1024 * 1024, 1024, 1024 * 1024, 1024 * 1024, None);
+		assert_eq!(stores.cache_bytes(), IndexCacheBytes::default());
+		stores
+			.adjacency_resolve()
+			.insert((NamespaceId(1), DatabaseId(1), TableId(1), 7), &RecordIdKey::Number(7))
+			.unwrap();
+		let document = Arc::new(StoredDocument {
+			length: Some(3),
+			terms: None,
+		});
+		stores.fulltext_cache().insert_document(&TermScope::for_test(5, 9), 42, document);
+		let held = stores.cache_bytes();
+		assert!(held.graph_resolve > 0 && held.fulltext > 0, "{held:?}");
+
+		stores.clear_caches();
+		assert_eq!(stores.cache_bytes(), IndexCacheBytes::default());
+
+		stores.resize_caches(4096, 4096, 4096);
+		stores.evict_hnsw_indexes().await;
+		assert_eq!(stores.0.hnsw_indexes.len().await, 0);
+	}
 
 	/// A derived store shares its parent's dictionaries, and does not share
 	/// everything else by aliasing the whole store.

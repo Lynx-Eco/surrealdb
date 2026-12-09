@@ -38,6 +38,11 @@ pub struct SurrealKvConfig {
 	/// place when it is opened (default: false, which refuses to open it). The datastore reads the
 	/// same key to decide whether to upgrade the data such a directory holds.
 	pub experimental_upgrade_from_3x: bool,
+	/// The worker threads of the process's shared blocking pool, which runs the engine's
+	/// blocking work, or `None` for the pool's default (key `kvs_threadpool_size`). Applied by
+	/// the first datastore of the process to build the pool, and only when the operator has not
+	/// set `SURREAL_KVS_THREADPOOL_SIZE`; see `surrealdb_kvs::threadpool::initialise_with`.
+	pub threadpool_size: Option<usize>,
 }
 
 const KIB: u64 = 1024;
@@ -107,6 +112,7 @@ impl Default for SurrealKvConfig {
 			block_cache_capacity: default_block_cache_capacity(),
 			max_memtable_size: default_max_memtable_size(),
 			experimental_upgrade_from_3x: false,
+			threadpool_size: None,
 		}
 	}
 }
@@ -178,7 +184,8 @@ impl Config for SurrealKvConfig {
 			.parse_key("surrealkv_vlog_threshold", &mut self.vlog_threshold)
 			.parse_key("surrealkv_block_cache_capacity", &mut self.block_cache_capacity)
 			.parse_key("surrealkv_max_memtable_size", &mut self.max_memtable_size)
-			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x);
+			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x)
+			.parse_key_option("kvs_threadpool_size", &mut self.threadpool_size);
 
 		if map.has_key("datastore_sync") {
 			map.parse_key("datastore_sync", &mut self.sync_mode);
@@ -302,6 +309,17 @@ mod test {
 		let config = map.load::<SurrealKvConfig>();
 		assert!(config.versioned);
 		assert_eq!(config.sync_mode, default_sync_mode());
+	}
+
+	/// The pool size an embedding application passes reaches the config, and an
+	/// absent or unreadable one leaves the pool's default.
+	#[test]
+	fn test_surrealkv_config_threadpool_size() {
+		assert_eq!(ConfigMap::empty().load::<SurrealKvConfig>().threadpool_size, None);
+		let map = ConfigMap::empty().with_key_value("kvs_threadpool_size", "2");
+		assert_eq!(map.load::<SurrealKvConfig>().threadpool_size, Some(2));
+		let map = ConfigMap::empty().with_key_value("kvs_threadpool_size", "two");
+		assert_eq!(map.load::<SurrealKvConfig>().threadpool_size, None);
 	}
 
 	#[test]

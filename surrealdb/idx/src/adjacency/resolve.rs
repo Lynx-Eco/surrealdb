@@ -81,6 +81,22 @@ impl AdjacencyResolveCache {
 		}
 	}
 
+	/// The bytes the cache holds now, as its weigher counts them.
+	pub fn weight(&self) -> u64 {
+		self.cache.weight()
+	}
+
+	/// Drops every cached resolution; the next resolution of each id reads
+	/// the mapping.
+	pub fn clear(&self) {
+		self.cache.drain().for_each(drop);
+	}
+
+	/// Bounds the cache to roughly `size` bytes, evicting what is over it.
+	pub fn set_capacity(&self, size: u64) {
+		self.cache.set_capacity(size);
+	}
+
 	/// Serves a cached resolution.
 	fn get(&self, key: &CacheKey) -> Option<RecordIdKey> {
 		self.cache.get(key).map(|cached| cached.key.clone())
@@ -89,7 +105,7 @@ impl AdjacencyResolveCache {
 	/// Caches one resolution, measuring the record key's encoded length
 	/// as its weight. Called only on resolution misses, so the encode
 	/// costs nothing on the hit path.
-	fn insert(&self, key: CacheKey, record: &RecordIdKey) -> Result<()> {
+	pub(crate) fn insert(&self, key: CacheKey, record: &RecordIdKey) -> Result<()> {
 		let weight = storekey::encode_vec(record).map_err(anyhow::Error::from_boxed)?.len();
 		self.cache.insert(
 			key,
@@ -161,6 +177,35 @@ pub async fn resolve_doc_ids(
 mod tests {
 	use super::*;
 	use crate::val::Array;
+
+	/// A clear empties the cache, which then fills again; a smaller bound
+	/// evicts down to it.
+	#[test]
+	fn the_cache_clears_and_resizes() {
+		let cache = AdjacencyResolveCache::new(1024 * 1024);
+		for id in 0..100u64 {
+			cache
+				.insert((NamespaceId(1), DatabaseId(1), TableId(1), id), &RecordIdKey::Number(7))
+				.unwrap();
+		}
+		assert!(cache.weight() > 0);
+		cache.clear();
+		assert_eq!(cache.weight(), 0);
+		assert_eq!(cache.get(&(NamespaceId(1), DatabaseId(1), TableId(1), 3)), None);
+		for id in 0..100u64 {
+			cache
+				.insert((NamespaceId(1), DatabaseId(1), TableId(1), id), &RecordIdKey::Number(7))
+				.unwrap();
+		}
+		assert_eq!(
+			cache.get(&(NamespaceId(1), DatabaseId(1), TableId(1), 3)),
+			Some(RecordIdKey::Number(7))
+		);
+		let full = cache.weight();
+		cache.set_capacity(full / 4);
+		assert!(cache.weight() < full, "a smaller bound evicted");
+		assert!(cache.weight() <= cache.cache.capacity());
+	}
 
 	/// The cache evicts strictly by weight, so every entry must be charged
 	/// what it actually holds: a composite (array) key weighed as a flat

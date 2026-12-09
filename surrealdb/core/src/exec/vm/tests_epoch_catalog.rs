@@ -765,3 +765,177 @@ async fn a_writer_that_changed_a_field_reads_its_own_catalog_for_its_gate_and_pu
 	assert!(!purge_gate(&reader).await, "nothing the writer wrote is served");
 	reader.cancel().await.expect("cancelled");
 }
+
+const MANY_TABLES: &str = "
+	DEFINE TABLE person SCHEMAFULL;
+	DEFINE FIELD name ON person TYPE string;
+	DEFINE TABLE plain SCHEMAFULL;
+	DEFINE FIELD a ON plain TYPE string;
+	DEFINE FIELD b ON plain TYPE option<int> DEFAULT 1;
+	DEFINE TABLE refd SCHEMALESS;
+	DEFINE FIELD target ON refd TYPE record<person> REFERENCE;
+	DEFINE FIELD note ON refd TYPE option<string>;
+";
+
+async fn ids(
+	txn: &crate::kvs::Transaction,
+) -> (crate::catalog::NamespaceId, crate::catalog::DatabaseId) {
+	let ns = txn.get_ns_by_name("test", None).await.expect("read").expect("defined").namespace_id;
+	let db =
+		txn.get_db_by_name("test", "test", None).await.expect("read").expect("defined").database_id;
+	(ns, db)
+}
+
+/// The read of a database's `REFERENCE` fields compiles the fields of the tables that declare one,
+/// and no other table's: every delete plans with it, and compiling the schema of every table there
+/// kept every table's compiled fields under the catalog epoch.
+#[tokio::test]
+async fn the_reference_read_compiles_only_the_tables_that_declare_one() {
+	let db = TestDb::quiescent(MANY_TABLES, false).await;
+	let ds = db.datastore();
+	let (person, plain, refd) =
+		(TableName::from("person"), TableName::from("plain"), TableName::from("refd"));
+
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	let read = reader.reference_fields(ns, db_id, None).await.expect("read");
+	assert!(!reader.holds_fields_for_test(ns, db_id, &plain), "no field of `plain` is compiled");
+	assert!(!reader.holds_fields_for_test(ns, db_id, &person), "no field of `person` is compiled");
+	assert!(
+		!reader.holds_fields_for_test(ns, db_id, &refd),
+		"the whole list of `refd` is not kept"
+	);
+	assert_eq!(read.tables.len(), 1, "one table declares a reference");
+	let (table, fields) = &read.tables[0];
+	assert_eq!(*table, refd);
+	let all = reader.all_tb_fields(ns, db_id, &refd, None).await.expect("read");
+	let declared: Vec<_> = all.iter().filter(|field| field.reference.is_some()).cloned().collect();
+	assert_eq!(**fields, *declared, "the same definitions as the filtered list");
+	assert_eq!(fields.len(), 1);
+	reader.cancel().await.expect("cancelled");
+
+	// A list already held is filtered, not compiled again.
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let read = reader.reference_fields(ns, db_id, None).await.expect("read");
+	assert_eq!(*read.tables[0].1, *declared);
+	reader.cancel().await.expect("cancelled");
+}
+
+/// The reference read is kept under the catalog epoch, so another transaction of the epoch (a warm
+/// delete) is answered it without reading any table's fields.
+#[tokio::test]
+async fn the_reference_read_is_shared_by_the_transactions_of_an_epoch() {
+	let db = TestDb::quiescent(MANY_TABLES, false).await;
+	let ds = db.datastore();
+	let first = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&first).await;
+	let read = first.reference_fields(ns, db_id, None).await.expect("read");
+	first.cancel().await.expect("cancelled");
+	let second = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let again = second.reference_fields(ns, db_id, None).await.expect("read");
+	assert!(Arc::ptr_eq(&read, &again), "the second transaction is answered the first one's read");
+	assert!(
+		!second.holds_fields_for_test(ns, db_id, &TableName::from("refd")),
+		"and holds no whole field list"
+	);
+	second.cancel().await.expect("cancelled");
+}
+
+/// A delete compiles the fields of the tables its plan reads, and not the schema of every table of
+/// the database.
+#[tokio::test]
+async fn a_delete_compiles_no_field_of_a_table_it_does_not_touch() {
+	let db = TestDb::quiescent(MANY_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let plain = TableName::from("plain");
+	run(ds, &owner, "CREATE person:1 SET name = 'ann'").await;
+	run(ds, &owner, "DELETE person:1").await;
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	assert!(
+		!reader.holds_fields_for_test(ns, db_id, &plain),
+		"the delete kept no compiled field of `plain` for the epoch"
+	);
+	reader.cancel().await.expect("cancelled");
+}
+
+const WALKED_TABLES: &str = "
+	DEFINE TABLE person SCHEMAFULL;
+	DEFINE FIELD name ON person TYPE string;
+	DEFINE TABLE log SCHEMALESS;
+	DEFINE TABLE plain SCHEMAFULL;
+	DEFINE FIELD a ON plain TYPE string;
+	DEFINE FIELD b ON plain TYPE option<int> DEFAULT 1;
+	DEFINE EVENT noted ON plain WHEN $event = 'CREATE' THEN { CREATE log SET at = 1 };
+	DEFINE TABLE refd SCHEMALESS;
+	DEFINE FIELD target ON refd TYPE record<person> REFERENCE;
+";
+
+/// The walk over every table, which a write whose target is evaluated plans with, reads each
+/// table's fields and events without keeping them: it visits every table once per catalog epoch,
+/// and what it kept was the compiled schema of every table.
+#[tokio::test]
+async fn the_every_table_walk_keeps_no_compiled_field_or_event() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let ds = db.datastore();
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	let walked = super::speculate::every_table_reach(&reader, ns, db_id, false)
+		.await
+		.expect("the catalog reads");
+	for name in ["person", "log", "plain", "refd"] {
+		let table = TableName::from(name);
+		assert!(walked.tables().contains(&table), "the walk visits `{name}`");
+		assert!(
+			!reader.holds_fields_for_test(ns, db_id, &table),
+			"no compiled field list of `{name}` is kept"
+		);
+		assert!(
+			!reader.holds_events_for_test(ns, db_id, &table),
+			"no compiled event list of `{name}` is kept"
+		);
+	}
+	reader.cancel().await.expect("cancelled");
+}
+
+/// A read that keeps nothing answers what a read that keeps would, and answers a list the
+/// transaction already holds without compiling it again.
+#[tokio::test]
+async fn an_unkept_read_answers_the_kept_list() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let ds = db.datastore();
+	let plain = TableName::from("plain");
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	let compiled = reader.all_tb_fields_unkept(ns, db_id, &plain).await.expect("read");
+	let events = reader.all_tb_events_unkept(ns, db_id, &plain).await.expect("read");
+	assert_eq!(events.len(), 1, "the one event of `plain`");
+	assert!(!reader.holds_fields_for_test(ns, db_id, &plain), "the unkept read kept nothing");
+	let kept = reader.all_tb_fields(ns, db_id, &plain, None).await.expect("read");
+	assert_eq!(*compiled, *kept, "the same definitions");
+	let held = reader.all_tb_fields_unkept(ns, db_id, &plain).await.expect("read");
+	assert!(Arc::ptr_eq(&held, &kept), "a list the transaction holds is answered");
+	reader.cancel().await.expect("cancelled");
+}
+
+/// A delete whose target is evaluated plans with the walk over every table, and leaves no
+/// compiled field or event list of a table it does not write.
+#[tokio::test]
+async fn a_delete_of_an_evaluated_target_keeps_no_other_tables_schema() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let plain = TableName::from("plain");
+	run(ds, &owner, "CREATE person:1 SET name = 'ann'").await;
+	run(ds, &owner, "FOR $t IN ['person'] { DELETE type::record($t, 1); }").await;
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	assert!(
+		!reader.holds_fields_for_test(ns, db_id, &plain),
+		"the delete kept no compiled field of `plain` for the epoch"
+	);
+	assert!(
+		!reader.holds_events_for_test(ns, db_id, &plain),
+		"the delete kept no compiled event of `plain` for the epoch"
+	);
+	reader.cancel().await.expect("cancelled");
+}

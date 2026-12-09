@@ -418,7 +418,15 @@ impl Builder {
 		self
 	}
 
-	/// Adds a channel for receiving notifications from this datastore
+	/// Adds a channel for receiving notifications from this datastore.
+	///
+	/// The channel's capacity is the caller's: the datastore never waits on it
+	/// in a commit. Notifications are queued, in commit order, on an unbounded
+	/// queue per node, and a task sends them into `channel`, waiting while it is
+	/// full; a burst over the capacity waits in that queue. A bounded channel
+	/// allocates its slots when it is made
+	/// ([`NOTIFICATIONS_CHANNEL_SIZE`](surrealdb_cnf::NOTIFICATIONS_CHANNEL_SIZE)
+	/// is the size the server picks).
 	pub fn with_notify(mut self, channel: Sender<PublicNotification>) -> Self {
 		self.notify_channel = Some(channel);
 		self
@@ -687,7 +695,6 @@ impl Builder {
 		builder: Box<dyn TransactionBuilder>,
 		buckets: BucketsManager,
 	) -> Result<Arc<Datastore>> {
-		let triggers = Arc::new(surrealdb_datastore::triggers::CommitTriggers::new());
 		// Read before `self` is partially moved below.
 		let maintenance = self.maintenance;
 		let startup = self.startup;
@@ -714,6 +721,10 @@ impl Builder {
 			None => FeatureLevelSetting::Unset,
 		};
 		let config = Arc::new(runtime_config);
+		let triggers =
+			Arc::new(surrealdb_datastore::triggers::CommitTriggers::with_epoch_catalog_bytes(
+				config.datastore.catalog_cache_bytes,
+			));
 		// One cell per store, attached before the factory is cloned into the index
 		// builder and the sequences, so that every transaction shares it.
 		let tf = TransactionFactory::new(

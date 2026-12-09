@@ -2503,6 +2503,103 @@ impl Datastore {
 		&self.index_stores
 	}
 
+	/// Drops what this datastore holds in memory only to save a read of the
+	/// store or a compilation: the three index caches (HNSW, full-text and graph
+	/// resolve), the HNSW graphs loaded in memory, the catalog snapshots shared
+	/// across transactions (the JWKS documents stay), the catalog definitions
+	/// kept per catalog epoch, among them the compiled field and event
+	/// definitions of every table read, and the compiled units the node keeps for
+	/// later requests (table reads, permissions, statements, closures and
+	/// function bodies, for client queries and for edge reads alike). For an
+	/// embedding application that is asked to give memory back.
+	///
+	/// Nothing is lost: each is read again from the store, or compiled again,
+	/// when it is next needed, which costs that read or that compilation, and
+	/// for an HNSW index a load of its graph. A query or write under way keeps
+	/// what it already holds. Not among them: the storage engine's block cache,
+	/// the DiskANN graph cache, and the bounds of the caches, which stay as they
+	/// are ([`Self::resize_index_caches`], [`Self::resize_catalog_cache`]).
+	#[cfg_attr(
+		feature = "observability",
+		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
+	)]
+	pub async fn clear_caches(&self) {
+		self.index_stores.clear_caches();
+		self.index_stores.evict_hnsw_indexes().await;
+		self.cache.evict_unpinned();
+		self.triggers.clear_epoch_catalog();
+		self.compiled_units.clear();
+		self.edge_compiled_units.clear();
+	}
+
+	/// Bounds the catalog definitions kept per catalog epoch to `bytes` of
+	/// estimated weight, evicting what is over it, as the `catalog_cache_bytes`
+	/// setting bounds them when the datastore is built, and answers `true`. A
+	/// datastore built without that setting bounds them to 4096 definitions,
+	/// whatever they weigh: it answers `false` and changes nothing.
+	///
+	/// The weight of a definition is an estimate of the memory it holds once
+	/// compiled (a field about 1.8 KB, an event 2 KB, a table 640 bytes, and
+	/// 256 bytes for each entry besides), fixed when it is kept. The cache is
+	/// split into shards when it is built, one per 512 KiB of the setting and at
+	/// most 16, each holding its share of the bound: a definition, or a listing
+	/// of a database's tables, heavier than about one shard's share is not kept
+	/// and is read from the store each time.
+	pub fn resize_catalog_cache(&self, bytes: u64) -> bool {
+		self.triggers.resize_epoch_catalog(bytes)
+	}
+
+	/// The estimated bytes of the catalog definitions kept per catalog epoch,
+	/// where the `catalog_cache_bytes` setting bounds them in bytes
+	/// ([`Self::resize_catalog_cache`]); `None` where they are bounded by count.
+	pub fn catalog_cache_bytes(&self) -> Option<u64> {
+		self.triggers.epoch_catalog_bytes()
+	}
+
+	/// How many keys the node keeps compiled units for, for client queries and
+	/// edge reads together.
+	#[cfg(test)]
+	pub(crate) fn compiled_units_len(&self) -> usize {
+		self.compiled_units.len() + self.edge_compiled_units.len()
+	}
+
+	/// How many commits through this datastore have written change-feed
+	/// entries ([`CommitTriggers::changefeed_commits`]): it moves once each
+	/// such commit's storage commit has returned successfully.
+	pub fn changefeed_commits(&self) -> u64 {
+		self.triggers.changefeed_commits()
+	}
+
+	/// Waits until [`Self::changefeed_commits`] differs from `seen`, and
+	/// returns it ([`CommitTriggers::changefeed_committed_after`]). A reader of
+	/// the change feed waits here with the count it last returned, so it reads
+	/// after each local commit to the feed instead of on a timer alone.
+	#[cfg_attr(
+		feature = "observability",
+		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::ds", skip_all)
+	)]
+	pub async fn changefeed_committed_after(&self, seen: u64) -> u64 {
+		self.triggers.changefeed_committed_after(seen).await
+	}
+
+	/// Bounds the three index caches to the given bytes, evicting what is over
+	/// each, as the `hnsw_cache_size`, `graph_resolve_cache_size` and
+	/// `fulltext_cache_size` settings bound them when the datastore is built
+	/// ([`IndexStores::resize_caches`]). What they hold is
+	/// [`IndexStores::cache_bytes`] of [`Self::index_store`].
+	pub fn resize_index_caches(
+		&self,
+		hnsw_cache_size: u64,
+		graph_resolve_cache_size: u64,
+		fulltext_cache_size: u64,
+	) {
+		self.index_stores.resize_caches(
+			hnsw_cache_size,
+			graph_resolve_cache_size,
+			fulltext_cache_size,
+		);
+	}
+
 	/// Set whether authentication is enabled for this Datastore.
 	pub fn with_auth_enabled(mut self, auth_enabled: bool) -> Self {
 		self.auth_enabled = auth_enabled;
@@ -2584,7 +2681,7 @@ impl Datastore {
 		Ok(())
 	}
 
-	#[cfg(feature = "jwks")]
+	#[cfg(any(feature = "jwks", test))]
 	pub(crate) fn cache(&self) -> &Arc<DatastoreCache> {
 		&self.cache
 	}

@@ -680,7 +680,7 @@ async fn reached(
 /// deletes, the actions of the `REFERENCE` fields of every table. The functions they call are
 /// named, not followed: a function definition does not move the catalog epoch, so each statement
 /// reads its body again.
-struct EveryTableReach {
+pub(super) struct EveryTableReach {
 	/// A schema statement, or a clause that cannot be inspected, was reached.
 	schema: bool,
 	/// The user-defined functions the clauses call, without the `fn::` prefix.
@@ -693,13 +693,21 @@ struct EveryTableReach {
 	tables: std::collections::BTreeSet<surrealdb_strand::TableName>,
 }
 
+#[cfg(test)]
+impl EveryTableReach {
+	/// The tables the walk visited.
+	pub(super) fn tables(&self) -> &std::collections::BTreeSet<surrealdb_strand::TableName> {
+		&self.tables
+	}
+}
+
 /// [`EveryTableReach`] for the database `ns`/`db` as `txn` reads it, with closures from outside the
 /// block or not, kept under the transaction's catalog epoch, which every change of a table, field,
 /// event or view moves ([`crate::kvs::Transaction::keep_derived`]); `None` where a catalog read
 /// fails. The listing is read either way, so a compilation that records its catalog reads depends
 /// on every table, as the walk does; a caller that takes the reference actions from it notes the
 /// read of the `REFERENCE` fields itself.
-async fn every_table_reach(
+pub(super) async fn every_table_reach(
 	txn: &crate::kvs::Transaction,
 	ns: crate::catalog::NamespaceId,
 	db: crate::catalog::DatabaseId,
@@ -755,8 +763,11 @@ async fn every_table_reach(
 		if !tables.insert(table.clone()) {
 			continue;
 		}
-		let events = txn.all_tb_events(ns, db, &table, None).await.ok()?;
-		let fields = txn.all_tb_fields(ns, db, &table, None).await.ok()?;
+		// Read without keeping what is compiled: the walk visits every table once per catalog
+		// epoch, and keeping each table's compiled fields and events would hold the schema of
+		// every table for as long as the epoch's definitions are kept.
+		let events = txn.all_tb_events_unkept(ns, db, &table).await.ok()?;
+		let fields = txn.all_tb_fields_unkept(ns, db, &table).await.ok()?;
 		let views = txn.all_tb_views(ns, db, &table, None).await.ok()?;
 		// An asynchronous event runs in a transaction of its own, after this
 		// one commits.

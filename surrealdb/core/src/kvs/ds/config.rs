@@ -165,6 +165,13 @@ pub(crate) struct DatastoreConfig {
 	/// Specifies the number of definitions which can be cached across transactions
 	/// (default: 1,000)
 	pub datastore_cache_size: usize,
+	/// The bound, in estimated bytes, of the catalog definitions kept per catalog
+	/// epoch, which hold the compiled definitions of every table, field and event
+	/// read (default: none, which bounds them to 4096 definitions whatever they
+	/// hold). Set, the bound can be moved while the datastore is open
+	/// ([`Datastore::resize_catalog_cache`](crate::kvs::Datastore::resize_catalog_cache));
+	/// unset, it cannot.
+	pub catalog_cache_bytes: Option<u64>,
 	/// The maximum number of keys that should be scanned at once for export queries
 	/// (default: 1000)
 	pub export_batch_size: u32,
@@ -197,6 +204,7 @@ impl Default for DatastoreConfig {
 	fn default() -> Self {
 		Self {
 			datastore_cache_size: 1_000,
+			catalog_cache_bytes: None,
 			export_batch_size: 1000,
 			live_query_engine: LiveQueryEngine::Inline,
 			live_query_retention: Duration::from_secs(3600),
@@ -209,6 +217,7 @@ impl Default for DatastoreConfig {
 impl cnf::Config for DatastoreConfig {
 	fn parse(&mut self, map: &cnf::ConfigMap) {
 		map.parse_key("datastore_cache_size", &mut self.datastore_cache_size)
+			.parse_key_option("catalog_cache_bytes", &mut self.catalog_cache_bytes)
 			.parse_key("export_batch_size", &mut self.export_batch_size)
 			.parse_key("live_query_engine", &mut self.live_query_engine)
 			.parse_key("feature_level", &mut self.feature_level)

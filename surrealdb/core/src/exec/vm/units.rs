@@ -394,7 +394,10 @@ impl ContextDeps {
 					let _ = view.visit_clauses(&mut names);
 				}
 			}
-			for field in txn.all_tb_fields(*ns, *db, tb, None).await.ok()?.iter() {
+			// Read without keeping what is compiled: the reads a compilation records can name
+			// every table of the database (the speculation's walk over every table notes each),
+			// and only the names the clauses hold are wanted here.
+			for field in txn.all_tb_fields_unkept(*ns, *db, tb).await.ok()?.iter() {
 				for expr in [&field.value, &field.assert, &field.computed].into_iter().flatten() {
 					let _ = expr.visit(&mut names);
 				}
@@ -598,6 +601,40 @@ impl CompiledUnits {
 	/// (`ExecConfig::statement_cache_size` is not `0`).
 	pub(crate) fn caches_statements(&self) -> bool {
 		self.request_statements.capacity() > 0
+	}
+
+	/// Drops every unit kept: the table, field-state, permission and stage
+	/// units, the expressions and statements, the request and session
+	/// statements, the closure and function units and the specialised bodies.
+	/// Each is compiled again when it is next requested.
+	pub(crate) fn clear(&self) {
+		self.table_reads.clear();
+		self.field_states.clear();
+		self.select_permissions.clear();
+		self.stage_bundles.clear();
+		self.exprs.clear();
+		self.statements.clear();
+		self.request_statements.clear();
+		self.session_statements.clear();
+		self.closure_units.clear();
+		self.function_calls.clear();
+		self.specialised_bodies.clear();
+	}
+
+	/// How many keys the node keeps units for, across its kinds of unit.
+	#[cfg(test)]
+	pub(crate) fn len(&self) -> usize {
+		self.table_reads.len()
+			+ self.field_states.len()
+			+ self.select_permissions.len()
+			+ self.stage_bundles.len()
+			+ self.exprs.len()
+			+ self.statements.len()
+			+ self.request_statements.len()
+			+ self.session_statements.len()
+			+ self.closure_units.len()
+			+ self.function_calls.len()
+			+ self.specialised_bodies.len()
 	}
 
 	/// How the requests for compiled top-level statements were served.

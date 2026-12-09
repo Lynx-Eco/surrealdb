@@ -1036,7 +1036,9 @@ impl PlanningCatalog {
 	/// Reads whether a table of the database that can hold edges stores code a delete of one of
 	/// its records runs, once: from every table the database defines, the events, views and
 	/// `REFERENCE` fields of each that is not `TYPE NORMAL`, and the `REFERENCE` fields of the
-	/// database that can name one of its records.
+	/// database that can name one of its records. Whether a table defines a `REFERENCE` field is
+	/// read from the database's reference fields, which list every table that does, so no
+	/// table's other fields are compiled for it.
 	async fn load_edge_code(&self) -> anyhow::Result<()> {
 		let Some((ns, db)) = self.ns_db else {
 			return Ok(());
@@ -1054,12 +1056,7 @@ impl PlanningCatalog {
 				!crate::exec::catalog_deps::references_to(&references, Some(&table.name))
 					.is_empty() || !self.txn.all_tb_events(ns, db, &table.name, None).await?.is_empty()
 					|| !self.txn.all_tb_views(ns, db, &table.name, None).await?.is_empty()
-					|| self
-						.txn
-						.all_tb_fields(ns, db, &table.name, None)
-						.await?
-						.iter()
-						.any(|field| field.reference.is_some());
+					|| references.tables.iter().any(|(defining, _)| *defining == table.name);
 			if held {
 				break;
 			}

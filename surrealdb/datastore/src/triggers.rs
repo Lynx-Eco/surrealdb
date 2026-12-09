@@ -490,6 +490,12 @@ pub struct CommitTriggers {
 	/// by a concurrent write — possibly behind the scan's position, so the
 	/// queue is not at rest.
 	async_events_queued: AtomicU64,
+	/// How many commits through the datastore have written change-feed entries,
+	/// counted once each storage commit has returned successfully; see
+	/// [`Self::changefeed_committed_after`].
+	changefeed_commits: AtomicU64,
+	/// Woken each time [`Self::changefeed_commits`] moves.
+	changefeed_commit: Notify,
 	/// Bounded index-build passes, notified when a statement leaves an index
 	/// build for them to run.
 	pub index_build: Notify,
@@ -559,6 +565,89 @@ pub type BeforeCommitHook =
 impl CommitTriggers {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// Triggers whose catalog definitions kept per catalog epoch
+	/// ([`crate::cache::epoch`]) are bounded to `bytes` of estimated weight, or,
+	/// where it is `None`, to 4096 definitions, as [`Self::new`] bounds them.
+	/// Only a bound in bytes can be moved later ([`Self::resize_epoch_catalog`]).
+	pub fn with_epoch_catalog_bytes(bytes: Option<u64>) -> Self {
+		Self {
+			epoch_catalog: crate::cache::epoch::EpochCatalog::bounded(bytes),
+			..Self::default()
+		}
+	}
+
+	/// Count one commit through this datastore that wrote change-feed
+	/// entries, once its storage commit has returned successfully, and wake
+	/// every task waiting in [`Self::changefeed_committed_after`]. Never waits:
+	/// a waiter holds nothing the commit needs.
+	pub(crate) fn changefeed_committed(&self) {
+		self.changefeed_commits.fetch_add(1, Ordering::Release);
+		self.changefeed_commit.notify_waiters();
+	}
+
+	/// How many commits through this datastore have written change-feed
+	/// entries so far. The count moves once each such commit's storage commit
+	/// has returned successfully, so the entries it wrote are visible to a read
+	/// made after the count is seen to move.
+	///
+	/// A commit that fails, is cancelled, or is abandoned by its caller before
+	/// its storage commit returns moves nothing, even where the storage engine
+	/// still applies it; a reader that must see such a commit reads the feed on
+	/// a timer as well. Commits made by other processes, or by another datastore
+	/// over the same store, are not counted.
+	pub fn changefeed_commits(&self) -> u64 {
+		self.changefeed_commits.load(Ordering::Acquire)
+	}
+
+	/// Waits until [`Self::changefeed_commits`] differs from `seen`, and
+	/// returns it. Returns at once when it already differs, so a reader that
+	/// passes the count it last returned misses no commit made since; several
+	/// commits made while the reader was away are seen as one move.
+	#[cfg_attr(
+		feature = "observability",
+		tracing::instrument(level = "trace", target = "surrealdb::core::kvs::tx", skip_all)
+	)]
+	pub async fn changefeed_committed_after(&self, seen: u64) -> u64 {
+		loop {
+			let mut notified = std::pin::pin!(self.changefeed_commit.notified());
+			// Registered before the count is read, so a commit counted after
+			// the read wakes this wait.
+			notified.as_mut().enable();
+			let count = self.changefeed_commits();
+			if count != seen {
+				return count;
+			}
+			notified.await;
+		}
+	}
+
+	/// Drops the catalog definitions kept per catalog epoch
+	/// ([`crate::cache::epoch`]); transactions read them from the store again,
+	/// and keep them again, as they read them.
+	pub fn clear_epoch_catalog(&self) {
+		self.epoch_catalog.clear();
+	}
+
+	/// How many catalog definitions are kept per catalog epoch.
+	pub fn epoch_catalog_len(&self) -> usize {
+		self.epoch_catalog.len()
+	}
+
+	/// The estimated bytes of the catalog definitions kept per catalog epoch,
+	/// where they are bounded in bytes ([`Self::with_epoch_catalog_bytes`]);
+	/// `None` where they are bounded by count.
+	pub fn epoch_catalog_bytes(&self) -> Option<u64> {
+		self.epoch_catalog.in_bytes().then(|| self.epoch_catalog.weight())
+	}
+
+	/// Bounds the catalog definitions kept per catalog epoch to `bytes` of
+	/// estimated weight, evicting what is over it, and answers `true`, where
+	/// they are bounded in bytes; answers `false` and changes nothing where they
+	/// are bounded by count.
+	pub fn resize_epoch_catalog(&self, bytes: u64) -> bool {
+		self.epoch_catalog.resize(bytes)
 	}
 
 	/// Count one commit that queued async events, after the commit.

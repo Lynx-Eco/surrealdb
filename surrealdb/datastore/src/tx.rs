@@ -822,6 +822,9 @@ pub struct Transaction {
 	trigger_table_migration: AtomicBool,
 	/// Whether a commit of this transaction queued a reclaim entry.
 	trigger_reclaim: AtomicBool,
+	/// Whether a commit of this transaction writes change-feed entries
+	/// ([`CommitTriggers::changefeed_commits`]).
+	trigger_changefeed_commit: AtomicBool,
 	/// The keys of the table migration requests this transaction wrote, which no other
 	/// transaction sees until it commits ([`Self::hold_table_for_removal`]).
 	migration_requests_made: parking_lot::Mutex<Vec<Vec<u8>>>,
@@ -2598,6 +2601,7 @@ impl Transaction {
 			trigger_graph_fold: AtomicBool::new(false),
 			trigger_table_migration: AtomicBool::new(false),
 			trigger_reclaim: AtomicBool::new(false),
+			trigger_changefeed_commit: AtomicBool::new(false),
 			migration_requests_made: parking_lot::Mutex::default(),
 			live_bucket: crate::triggers::NO_LIVE_BUCKET,
 			live_write_epoch: AtomicU64::new(NO_LIVE_EPOCH),
@@ -3705,6 +3709,11 @@ impl Transaction {
 		}
 		self.discard_rollback_actions().await;
 		self.run_commit_actions().await;
+		if self.trigger_changefeed_commit.load(Ordering::Relaxed) {
+			// Counted after the storage commit returned, so its feed entries are
+			// visible to a reader the count wakes.
+			self.triggers.changefeed_committed();
+		}
 		if self.trigger_async_event.load(Ordering::Relaxed) {
 			// Notify after commit so queued events are visible to workers.
 			self.triggers.async_event_queued();
@@ -7518,7 +7527,10 @@ impl Transaction {
 	/// fields after a change to one table so reads that table's fields and the
 	/// two scans that identify the catalog of every table, which are held for
 	/// the transaction while it stamps no catalog version. The answer is held
-	/// for the transaction under the catalog state it was read in.
+	/// for the transaction under the catalog state it was read in, and kept
+	/// under the catalog epoch, where the transactions of the epoch read it
+	/// without reading any table's fields: it holds the compiled `REFERENCE`
+	/// fields alone, not the other fields of their tables.
 	#[inline(never)]
 	pub fn reference_fields(
 		&self,
@@ -7544,6 +7556,18 @@ impl Transaction {
 				return Ok(read);
 			}
 		}
+		// The answer another transaction of this catalog epoch read: the fields are a function of
+		// the catalog the epoch names, so a warm delete reads no table's field range.
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(kept) = shared.get::<ReferenceFields>(
+				&crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
+			) && (Arc::ptr_eq(&kept.state, &state) || *kept.state == *state)
+		{
+			if held {
+				self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&kept) as _));
+			}
+			return Ok(kept);
+		}
 		if let Some(previous) = previous
 			&& *previous.state == *state
 		{
@@ -7554,6 +7578,10 @@ impl Transaction {
 			if held {
 				self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&fields) as _));
 			}
+			self.keep_for_epoch(
+				|epoch| crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
+				&fields,
+			);
 			return Ok(fields);
 		}
 		let version_of = |state: &DatabaseCatalogState| -> HashMap<TableName, Uuid> {
@@ -7573,9 +7601,7 @@ impl Transaction {
 				}
 				continue;
 			}
-			let fields = self.tb_fields_unnoted(ns, db, table).await?;
-			let declared: Arc<[catalog::FieldDefinition]> =
-				fields.iter().filter(|field| field.reference.is_some()).cloned().collect();
+			let declared = self.tb_reference_fields_unnoted(ns, db, table).await?;
 			if !declared.is_empty() {
 				tables.push((table.clone(), declared));
 			}
@@ -7587,6 +7613,10 @@ impl Transaction {
 		if held {
 			self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&fields) as _));
 		}
+		self.keep_for_epoch(
+			|epoch| crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
+			&fields,
+		);
 		Ok(fields)
 	}
 
@@ -7668,6 +7698,157 @@ impl Transaction {
 			&Arc::new(Arc::clone(&val)),
 		);
 		Ok(val)
+	}
+
+	/// The `REFERENCE` fields of `tb`, as [`Self::tb_fields_unnoted`] lists
+	/// them, with no read noted and none of the table's other fields compiled.
+	///
+	/// A field list this transaction or its catalog epoch already holds is
+	/// filtered. Otherwise the table's stored definitions are read, only those
+	/// that carry a reference are compiled, and nothing is kept: a read of a
+	/// database's reference fields compiles the fields of the tables that
+	/// declare one, not the schema of every table. The definitions derived from
+	/// the components of a record id carry no reference, so the stored
+	/// definitions hold every reference field of the table.
+	async fn tb_reference_fields_unnoted(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+	) -> Result<Arc<[catalog::FieldDefinition]>> {
+		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
+		let held = match self.cache.get(&qey) {
+			Some(val) => Some(val.try_into_fds()?),
+			None => self.epoch_catalog().and_then(|(epoch, shared)| {
+				shared
+					.get::<Arc<[catalog::FieldDefinition]>>(&crate::cache::epoch::Lookup::Fields(
+						epoch, ns, db, tb,
+					))
+					.map(|held| Arc::clone(&*held))
+			}),
+		};
+		if let Some(fields) = held {
+			return Ok(fields.iter().filter(|field| field.reference.is_some()).cloned().collect());
+		}
+		let range = FieldPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), None).await?;
+		let stored: Arc<[catalog::StoredFieldDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		stored
+			.iter()
+			.filter(|field| field.reference.is_some())
+			.map(catalog::FieldDefinition::from_stored)
+			.collect()
+	}
+
+	/// The fields of `tb` as [`TableProvider::all_tb_fields`] reads them at
+	/// the current version, with the same read noted, and nothing kept.
+	///
+	/// A list this transaction or its catalog epoch already holds is answered.
+	/// Otherwise the table's stored definitions are read and compiled, and the
+	/// list is the caller's alone: it is held neither for the transaction nor
+	/// under the epoch. For a walk over every table of a database that reads
+	/// each table's clauses once, so that the walk does not leave the compiled
+	/// schema of every table behind; a table a statement goes on to read is
+	/// read, compiled and kept then.
+	pub async fn all_tb_fields_unkept(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+	) -> Result<Arc<[catalog::FieldDefinition]>> {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
+		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
+		if let Some(val) = self.cache.get(&qey) {
+			return val.try_into_fds();
+		}
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(held) = shared.get::<Arc<[catalog::FieldDefinition]>>(
+				&crate::cache::epoch::Lookup::Fields(epoch, ns, db, tb),
+			) {
+			return Ok(Arc::clone(&*held));
+		}
+		let range = FieldPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), None).await?;
+		let stored: Arc<[catalog::StoredFieldDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		catalog::fields_from_stored(&stored)
+	}
+
+	/// The events of `tb` as [`TableProvider::all_tb_events`] reads them at
+	/// the current version, with the same read noted, and nothing kept, as
+	/// [`Self::all_tb_fields_unkept`] reads its fields.
+	pub async fn all_tb_events_unkept(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+	) -> Result<Arc<[catalog::EventDefinition]>> {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
+		let qey = cache::tx::Lookup::Evs(ns, db, tb.as_str());
+		if let Some(val) = self.cache.get(&qey) {
+			return val.try_into_evs();
+		}
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(held) = shared.get::<Arc<[catalog::EventDefinition]>>(
+				&crate::cache::epoch::Lookup::Events(epoch, ns, db, tb),
+			) {
+			return Ok(Arc::clone(&*held));
+		}
+		let range = EventPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), None).await?;
+		let stored: Arc<[catalog::StoredEventDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		catalog::from_stored_all(&stored)
+	}
+
+	/// Whether this transaction, or the catalog epoch it names, holds the
+	/// compiled event list of `tb`, as [`Self::holds_fields_for_test`] for
+	/// its fields.
+	#[cfg(any(test, feature = "test-hooks"))]
+	#[doc(hidden)]
+	pub fn holds_events_for_test(&self, ns: NamespaceId, db: DatabaseId, tb: &TableName) -> bool {
+		self.cache.get(&cache::tx::Lookup::Evs(ns, db, tb.as_str())).is_some()
+			|| self.catalog_epoch().is_some_and(|epoch| {
+				self.triggers
+					.epoch_catalog
+					.get::<Arc<[catalog::EventDefinition]>>(&crate::cache::epoch::Lookup::Events(
+						epoch, ns, db, tb,
+					))
+					.is_some()
+			})
+	}
+
+	/// Whether this transaction, or the catalog epoch it names, holds the
+	/// compiled field list of `tb`. Tests read it to assert that a path
+	/// compiled no table it had no need of.
+	#[cfg(any(test, feature = "test-hooks"))]
+	#[doc(hidden)]
+	pub fn holds_fields_for_test(&self, ns: NamespaceId, db: DatabaseId, tb: &TableName) -> bool {
+		self.cache.get(&cache::tx::Lookup::Fds(ns, db, tb.as_str())).is_some()
+			|| self.catalog_epoch().is_some_and(|epoch| {
+				self.triggers
+					.epoch_catalog
+					.get::<Arc<[catalog::FieldDefinition]>>(&crate::cache::epoch::Lookup::Fields(
+						epoch, ns, db, tb,
+					))
+					.is_some()
+			})
 	}
 
 	/// Answer this transaction's later reads of `tb`'s definition, fields and
@@ -11020,6 +11201,7 @@ impl Transaction {
 			trigger_graph_fold: AtomicBool::new(false),
 			trigger_table_migration: AtomicBool::new(false),
 			trigger_reclaim: AtomicBool::new(false),
+			trigger_changefeed_commit: AtomicBool::new(false),
 			migration_requests_made: parking_lot::Mutex::default(),
 			live_bucket: crate::triggers::NO_LIVE_BUCKET,
 			live_write_epoch: AtomicU64::new(NO_LIVE_EPOCH),
@@ -12834,6 +13016,10 @@ impl Transaction {
 		// Nothing buffered in either keyspace -> nothing to do.
 		if cf_changes.is_empty() && lqe_changes.is_empty() {
 			return Ok(());
+		}
+		// A successful commit then counts as one that wrote the feed.
+		if !cf_changes.is_empty() {
+			self.trigger_changefeed_commit.store(true, Ordering::Relaxed);
 		}
 		// LYNX PATCH (sync-plan D3): reserve a stamp from the same oracle in the
 		// set of change-feed commits under way BEFORE minting this commit's
