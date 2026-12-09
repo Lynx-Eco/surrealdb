@@ -2951,7 +2951,7 @@ impl Datastore {
 		Ok(())
 	}
 
-	#[cfg(feature = "jwks")]
+	#[cfg(any(feature = "jwks", test))]
 	pub(crate) fn cache(&self) -> &Arc<DatastoreCache> {
 		&self.cache
 	}
