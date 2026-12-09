@@ -754,10 +754,14 @@ pub(crate) fn write_body(
 /// fails decides nothing, and `AND` and `OR` answer the operand that decides them without
 /// evaluating the other, as the VM's short circuit does.
 ///
-/// LYNX PATCH (t_39b4c0daf8c7): the operand an `AND` or an `OR` does not reach may also read any
-/// other parameter ([`admitted_unreached`]), as `$event = 'DELETE' AND $sync_delete != true` does:
-/// no parameter is read where the evaluation does not reach. A call, a subquery, a block, a
-/// closure or a field read stays outside the form there too.
+/// LYNX PATCH (t_39b4c0daf8c7, t_1af87a9a786e): the operand an `AND` or an `OR` does not reach may
+/// be any expression ([`admitted_when`]), as in `$event = 'DELETE' AND $sync_delete != true` and
+/// `$event = 'DELETE' AND !fn::sync_deleting()`: the VM never evaluates it (the right side of a
+/// short circuit is a lazy region), so nothing in it, a call, a subquery, a block or a field read
+/// included, is run or can change the answer. A block cannot rebind `$event` there either: the
+/// engine refuses `LET $event` when it compiles the clause, reached or not, and the clause is
+/// compiled whether or not the event is dormant. The first operand, which decides, keeps the form
+/// above.
 pub(crate) fn when_never_fires(when: &LogicalExpr, action: Action) -> bool {
 	let event = Value::from(match action {
 		Action::Create => "CREATE",
@@ -768,9 +772,10 @@ pub(crate) fn when_never_fires(when: &LogicalExpr, action: Action) -> bool {
 		&& matches!(when_value(when, &event), Some(Value::Bool(false) | Value::None | Value::Null))
 }
 
-/// LYNX PATCH (t_39b4c0daf8c7): whether `expr` is of the form [`when_never_fires`] admits when
-/// `$event` is `event`: an `AND` or an `OR` whose first operand decides it holds a second operand
-/// of the form [`admitted_unreached`] states, and every other node is [`admitted`].
+/// LYNX PATCH (t_39b4c0daf8c7, t_1af87a9a786e): whether `expr` is of the form
+/// [`when_never_fires`] admits when `$event` is `event`: an `AND` or an `OR` whose first operand
+/// decides it may hold any second operand, which the evaluation does not reach, and every other
+/// node is [`admitted`].
 fn admitted_when(expr: &LogicalExpr, event: &Value) -> bool {
 	let LogicalExpr::Binary {
 		left,
@@ -785,46 +790,7 @@ fn admitted_when(expr: &LogicalExpr, event: &Value) -> bool {
 	}
 	let decided = when_value(left, event)
 		.is_some_and(|left| left.is_truthy() == matches!(op, BinaryOperator::Or));
-	match decided {
-		true => admitted_unreached(right),
-		false => admitted_when(right, event),
-	}
-}
-
-/// LYNX PATCH (t_39b4c0daf8c7): the form an operand the evaluation does not reach may take: the
-/// form [`admitted`] states, with any parameter in place of `$event` alone.
-fn admitted_unreached(expr: &LogicalExpr) -> bool {
-	if let LogicalExpr::Param(_) = expr {
-		return true;
-	}
-	if let LogicalExpr::Prefix {
-		op: PrefixOperator::Not,
-		expr,
-	} = expr
-	{
-		return admitted_unreached(expr);
-	}
-	if let LogicalExpr::Binary {
-		left,
-		op,
-		right,
-	} = expr
-	{
-		return matches!(
-			op,
-			BinaryOperator::And
-				| BinaryOperator::Or
-				| BinaryOperator::Equal
-				| BinaryOperator::ExactEqual
-				| BinaryOperator::NotEqual
-				| BinaryOperator::Inside
-				| BinaryOperator::NotInside
-				| BinaryOperator::Contain
-				| BinaryOperator::NotContain
-		) && admitted_unreached(left)
-			&& admitted_unreached(right);
-	}
-	admitted(expr)
+	decided || admitted_when(right, event)
 }
 
 /// Whether every node of `expr` is of the form [`when_never_fires`] admits, including the operand
@@ -3492,6 +3458,25 @@ mod tests {
 			("$event = 'DELETE' AND !($a = 1 OR $b IN [1])", [true, true, false]),
 			("$event != 'DELETE' OR $other", [false, false, false]),
 			("$event = 'CREATE' OR $event = 'UPDATE' AND $x", [false, false, true]),
+			// LYNX PATCH (t_1af87a9a786e): it may be any expression, as no part of it runs: the
+			// live sync tombstone events' form, a call, a subquery, a block, a closure call, a
+			// field read and a cast. (A block that rebinds `$event` is refused when the engine
+			// compiles the clause, not here.)
+			("$event = 'DELETE' AND !fn::sync_deleting()", [true, true, false]),
+			(
+				"$event = 'DELETE' AND !fn::sync_deleting() AND $before.kind = 'user_created'",
+				[true, true, false],
+			),
+			("false AND fn::f()", [true, true, true]),
+			("$event = 'DELETE' AND (SELECT * FROM t)", [true, true, false]),
+			("$event = 'DELETE' AND $after.flag", [true, true, false]),
+			("$event = 'DELETE' AND { false }", [true, true, false]),
+			("$event = 'DELETE' AND { LET $event = 'DELETE'; true }", [true, true, false]),
+			("$event = 'DELETE' AND (|| true)()", [true, true, false]),
+			("$event = 'DELETE' AND $x < 1", [true, true, false]),
+			("$event = 'DELETE' AND <int> 'x'", [true, true, false]),
+			("$event IN ['CREATE', 'UPDATE'] AND fn::f()", [false, false, true]),
+			("$event != 'CREATE' OR fn::f()", [false, false, false]),
 		];
 		for (sql, expected) in cases {
 			let when = when_of(sql);
@@ -3528,17 +3513,17 @@ mod tests {
 			"1..2 = 3",
 			"1 / 0 = 1",
 			"$event *= 'A'",
-			"false AND fn::f()",
 			"true AND fn::f()",
 			"!fn::f()",
-			// LYNX PATCH (t_39b4c0daf8c7): only a parameter is admitted where the evaluation
-			// does not reach, and a reached one is still outside the form.
-			"$event = 'DELETE' AND (SELECT * FROM t)",
-			"$event = 'DELETE' AND $after.flag",
-			"$event = 'DELETE' AND { false }",
-			"$event = 'DELETE' AND $x < 1",
+			// LYNX PATCH (t_39b4c0daf8c7, t_1af87a9a786e): an operand the evaluation reaches is
+			// still outside the form: the first one, and a second one its first does not decide.
 			"$x AND $event = 'DELETE'",
+			"fn::f() AND $event = 'DELETE'",
+			"!fn::sync_deleting() AND $event = 'DELETE'",
 			"$event = 'DELETE' OR $x",
+			"$event = 'DELETE' OR fn::f()",
+			"$event = 'DELETE' OR !fn::sync_deleting()",
+			"($event = 'DELETE' OR fn::f()) AND $event = 'DELETE'",
 		] {
 			let when = when_of(sql);
 			for action in [Action::Create, Action::Update, Action::Delete] {
@@ -3631,6 +3616,56 @@ mod tests {
 			}
 			assert!(decided > sources.len() / 2, "most expressions fold: {decided}");
 		}
+	}
+
+	/// LYNX PATCH (t_1af87a9a786e): the engine never evaluates the operand an `AND` or an `OR`
+	/// does not reach, whatever it holds. Each operand below fails where it runs; behind a first
+	/// operand that decides, the expression answers that operand's value, the one [`when_value`]
+	/// folds, and [`when_never_fires`] admits the clause.
+	#[tokio::test]
+	async fn the_engine_never_evaluates_the_operand_a_short_circuit_does_not_reach() {
+		use crate::exec::operators::test_util::TestDb;
+
+		let db = TestDb::new("DEFINE FUNCTION fn::reached() { THROW 'reached'; };").await;
+		let operands = [
+			"fn::reached()",
+			"!fn::reached()",
+			"{ THROW 'reached' }",
+			"{ LET $x = fn::reached(); $x }",
+			"(|| fn::reached())()",
+			"(SELECT * FROM fn::reached())",
+			"<int> 'x'",
+		];
+		let run = async |source: &str| {
+			let mut responses = db
+				.datastore()
+				.execute(&format!("RETURN ({source});"), &TestDb::owner(), None)
+				.await
+				.expect("the script executes");
+			assert_eq!(responses.len(), 1, "{source}");
+			responses
+				.remove(0)
+				.result
+				.map(|ran| crate::val::convert_public_value_to_internal(ran).to_sql())
+				.map_err(|error| error.to_string())
+		};
+		for operand in operands {
+			assert!(run(operand).await.is_err(), "{operand} fails where it runs");
+			for (first, answer) in
+				[("'CREATE' = 'DELETE' AND", "false"), ("'CREATE' != 'DELETE' OR", "true")]
+			{
+				let source = format!("{first} {operand}");
+				assert_eq!(run(&source).await, Ok(answer.to_owned()), "{source}");
+			}
+			let when = when_of(&format!("$event = 'DELETE' AND {operand}"));
+			assert!(when_never_fires(&when, Action::Create), "{operand}");
+			assert!(!when_never_fires(&when, Action::Delete), "{operand}");
+		}
+		// What the engine refuses when it compiles a clause it refuses whether or not the operand
+		// is reached: a block cannot rebind `$event`.
+		let rebinding = "'CREATE' = 'DELETE' AND { LET $event = 'DELETE'; true }";
+		let refused = run(rebinding).await.expect_err("a rebinding of $event is refused");
+		assert!(refused.contains("protected variable"), "{rebinding}: {refused}");
 	}
 
 	#[test]
