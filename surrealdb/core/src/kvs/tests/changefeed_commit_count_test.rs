@@ -1,11 +1,14 @@
 //! The count of commits that wrote the change feed
 //! ([`Datastore::changefeed_commits`]), which a reader of the feed waits on
 //! to read after each local commit instead of on a timer alone. It moves once a
-//! commit to a change-feed table has returned, and for nothing else.
+//! commit to a change-feed table has returned, and when a change-feed
+//! reservation leaves the in-flight set without such a commit, as an entry it
+//! held back below the in-flight floor may have become readable.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use surrealdb_datastore::changefeed_inflight::changefeed_inflight_floor;
 use tokio::sync::Notify;
 
 use crate::dbs::{Capabilities, Session};
@@ -104,4 +107,61 @@ async fn a_cancel_moves_nothing_and_a_handed_on_commit_counts_once() {
 	assert_eq!(seen, start + 1);
 	run(&ds, "CREATE fed:3;").await;
 	assert_eq!(ds.changefeed_commits(), start + 2, "the next commit counts");
+}
+
+/// An entry visible above the reservation of a commit still under way is held
+/// back from a reader by the in-flight floor, after the count that woke it for
+/// that entry. When the reservation leaves without its commit being counted
+/// (here a cancel after storing the changes), the waiter is woken
+/// again to read the entry, instead of on its timer.
+#[tokio::test]
+async fn a_reservation_leaving_uncounted_wakes_the_waiter() {
+	let ds = open().await;
+
+	// In 4.1 dropping a commit hands it on. Cancel a transaction with
+	// staged change-feed entries to release its reservation uncounted.
+	use crate::catalog::Record;
+	use crate::catalog::providers::TableProvider;
+	use crate::kvs::TransactionType::Write;
+	use crate::val::{RecordId, RecordIdKey, TableName, Value};
+
+	let tx = ds.transaction(Write).await.unwrap();
+	let name = TableName::new("fed");
+	let tb = tx.expect_tb_by_name("test", "test", &name).await.unwrap();
+	let id = RecordId {
+		table: name.clone(),
+		key: RecordIdKey::Number(1),
+	};
+	tx.changefeed_buffer_record_change(
+		tb.namespace_id,
+		tb.database_id,
+		&name,
+		&id,
+		Record::new(Value::None).into_read_only(),
+		Record::new(Value::from("one")).into_read_only(),
+		false,
+	);
+	tx.store_changes().await.unwrap();
+	let held = changefeed_inflight_floor();
+	assert!(held.is_some(), "the transaction holds a reservation");
+
+	// The next commit is counted, and its entry, above that reservation, stays
+	// below the floor a reader reads.
+	let start = ds.changefeed_commits();
+	run(&ds, "CREATE fed:2;").await;
+	let seen = ds.changefeed_commits();
+	assert_eq!(seen, start + 1);
+	assert_eq!(changefeed_inflight_floor(), held, "its entry is held back");
+
+	let waiter = {
+		let ds = Arc::clone(&ds);
+		tokio::spawn(async move { ds.changefeed_committed_after(seen).await })
+	};
+	tx.cancel().await.unwrap();
+	let woken = tokio::time::timeout(Duration::from_secs(1), waiter)
+		.await
+		.expect("the reservation leaving wakes the waiter")
+		.expect("the waiter ends");
+	assert_eq!(woken, seen + 1);
+	assert_eq!(changefeed_inflight_floor(), None, "the cancel released the reservation");
 }
