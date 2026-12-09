@@ -2565,7 +2565,9 @@ impl Datastore {
 
 	/// How many commits through this datastore have written change-feed
 	/// entries ([`CommitTriggers::changefeed_commits`]): it moves once each
-	/// such commit's storage commit has returned successfully.
+	/// such commit's storage commit has returned successfully, and when a
+	/// change-feed reservation leaves the in-flight set without such a commit
+	/// (an entry it held back may have become readable).
 	pub fn changefeed_commits(&self) -> u64 {
 		self.triggers.changefeed_commits()
 	}

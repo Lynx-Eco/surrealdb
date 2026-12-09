@@ -3586,12 +3586,23 @@ impl Transaction {
 		// leaves the in-flight set. A commit abandoned before its outcome was
 		// known may still land, so its reservation stays for as long as the
 		// datastore holds such a commit counted (`hold_abandoned_commit`).
+		// LYNX PATCH (t_2bc6669a5c74): a commit that wrote the feed is
+		// counted here, once its reservation has left and before any await below,
+		// so no caller that stops waiting from here on leaves it uncounted. Any
+		// other reservation wakes the feed's waiters as it leaves.
+		let counted = committed.is_ok() && self.trigger_changefeed_commit.load(Ordering::Relaxed);
 		let reservation = self.changefeed_reservation.lock().take();
 		match reservation {
 			Some(reservation) if matches!(committed, Err(KvsError::CommitOutcomeUnknown(_))) => {
 				settle_changefeed_reservation(reservation);
 			}
+			Some(reservation) if counted => reservation.leave_counted(),
 			reservation => drop(reservation),
+		}
+		if counted {
+			// Counted after the storage commit returned, so its feed entries are
+			// visible to a reader the count wakes.
+			self.triggers.changefeed_committed();
 		}
 		#[cfg(any(test, feature = "test-hooks"))]
 		let committed = match committed {
@@ -3709,11 +3720,6 @@ impl Transaction {
 		}
 		self.discard_rollback_actions().await;
 		self.run_commit_actions().await;
-		if self.trigger_changefeed_commit.load(Ordering::Relaxed) {
-			// Counted after the storage commit returned, so its feed entries are
-			// visible to a reader the count wakes.
-			self.triggers.changefeed_committed();
-		}
 		if self.trigger_async_event.load(Ordering::Relaxed) {
 			// Notify after commit so queued events are visible to workers.
 			self.triggers.async_event_queued();
@@ -13030,7 +13036,10 @@ impl Transaction {
 		// which drops it; the field drops it with the transaction.
 		let reservation = self.timestamp().await?.as_versionstamp();
 		*self.changefeed_reservation.lock() =
-			Some(crate::changefeed_inflight::ChangefeedReservation::take(reservation));
+			Some(crate::changefeed_inflight::ChangefeedReservation::take(
+				reservation,
+				Arc::clone(&self.triggers),
+			));
 		// Both keyspaces share this commit's versionstamp.
 		let buf = &mut [0u8; _];
 		let ts = self.timestamp().await?.encode(buf);
@@ -18339,13 +18348,67 @@ mod speculation_tests {
 
 		let (tf, sequences) = factory().await;
 		let tx = tf.transaction(TransactionType::Write, sequences).await.unwrap();
-		*tx.changefeed_reservation.lock() = Some(ChangefeedReservation::take(u128::MAX - 7));
+		*tx.changefeed_reservation.lock() =
+			Some(ChangefeedReservation::take(u128::MAX - 7, Arc::clone(&tx.triggers)));
 		// The commit under way has finished the storage transaction already.
 		tx.tr.cancel().await.unwrap();
 		assert!(tx.cancel().await.is_err(), "the transaction was finished");
 		assert!(tx.changefeed_reservation.lock().is_some(), "cancel left it to the commit");
 		assert!(tx.cancel_bare().await.is_err(), "the transaction was finished");
 		assert!(tx.changefeed_reservation.lock().is_some(), "cancel_bare left it to the commit");
+	}
+
+	// LYNX PATCH (t_2bc6669a5c74).
+	/// A commit that wrote the change feed is counted as soon as its storage commit has returned
+	/// and its reservation has left the set, before its commit actions run: a caller that stops
+	/// waiting during them leaves nothing uncounted. It is counted once.
+	#[tokio::test]
+	async fn a_change_feed_commit_is_counted_before_its_commit_actions_run() {
+		use std::future::Future;
+		use std::pin::Pin;
+		use std::sync::atomic::Ordering;
+		use std::time::Duration;
+
+		use crate::changefeed_inflight::ChangefeedReservation;
+		use crate::close::{ActionScope, CommitAction};
+
+		/// A commit action that never ends.
+		struct Stalls;
+
+		impl CommitAction for Stalls {
+			fn run(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+				Box::pin(std::future::pending())
+			}
+
+			fn scope(&self) -> ActionScope {
+				ActionScope::Transaction
+			}
+		}
+
+		let (tf, sequences) = factory().await;
+		let tx = tf.transaction(TransactionType::Write, sequences).await.unwrap();
+		let triggers = Arc::clone(&tx.triggers);
+		let seen = triggers.changefeed_commits();
+		// As `store_changes` leaves a transaction that buffered change-feed entries.
+		tx.trigger_changefeed_commit.store(true, Ordering::Relaxed);
+		*tx.changefeed_reservation.lock() =
+			Some(ChangefeedReservation::take(u128::MAX - 9, Arc::clone(&triggers)));
+		tx.on_commit(Box::new(Stalls)).await;
+
+		tokio::select! {
+			_ = tx.commit() => panic!("the commit action never ends"),
+			counted = tokio::time::timeout(
+				Duration::from_secs(5),
+				triggers.changefeed_committed_after(seen),
+			) => {
+				assert_eq!(
+					counted.expect("counted while its commit actions still run"),
+					seen + 1
+				);
+			}
+		}
+		assert!(tx.changefeed_reservation.lock().is_none(), "the reservation has left");
+		assert_eq!(triggers.changefeed_commits(), seen + 1, "one count for the commit");
 	}
 
 	/// A write set aside for a build and counted back in answers the epoch its snapshot was taken
