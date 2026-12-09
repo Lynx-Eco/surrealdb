@@ -394,7 +394,10 @@ impl ContextDeps {
 					let _ = view.visit_clauses(&mut names);
 				}
 			}
-			for field in txn.all_tb_fields(*ns, *db, tb, None).await.ok()?.iter() {
+			// Read without keeping what is compiled: the reads a compilation records can name
+			// every table of the database (the speculation's walk over every table notes each),
+			// and only the names the clauses hold are wanted here.
+			for field in txn.all_tb_fields_unkept(*ns, *db, tb).await.ok()?.iter() {
 				for expr in [&field.value, &field.assert, &field.computed].into_iter().flatten() {
 					let _ = expr.visit(&mut names);
 				}
