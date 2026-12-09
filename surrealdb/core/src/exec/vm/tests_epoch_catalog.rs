@@ -821,6 +821,26 @@ async fn the_reference_read_compiles_only_the_tables_that_declare_one() {
 	reader.cancel().await.expect("cancelled");
 }
 
+/// The reference read is kept under the catalog epoch, so another transaction of the epoch (a warm
+/// delete) is answered it without reading any table's fields.
+#[tokio::test]
+async fn the_reference_read_is_shared_by_the_transactions_of_an_epoch() {
+	let db = TestDb::quiescent(MANY_TABLES, false).await;
+	let ds = db.datastore();
+	let first = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&first).await;
+	let read = first.reference_fields(ns, db_id, None).await.expect("read");
+	first.cancel().await.expect("cancelled");
+	let second = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let again = second.reference_fields(ns, db_id, None).await.expect("read");
+	assert!(Arc::ptr_eq(&read, &again), "the second transaction is answered the first one's read");
+	assert!(
+		!second.holds_fields_for_test(ns, db_id, &TableName::from("refd")),
+		"and holds no whole field list"
+	);
+	second.cancel().await.expect("cancelled");
+}
+
 /// A delete compiles the fields of the tables its plan reads, and not the schema of every table of
 /// the database.
 #[tokio::test]
