@@ -85,8 +85,9 @@
 //! point could otherwise return its reads to the snapshot's shapes while an enclosing write stands.
 //!
 //! What a database's catalog state names (its table keys, and the catalog versions proven against
-//! them) and which tables its `REFERENCE` fields can target are pure functions of its table
-//! definitions (`!tb`), version stamps (`!cv`) and field definitions (`!fd`). They are kept whole
+//! them), which tables its `REFERENCE` fields can target, and those fields themselves (compiled,
+//! with no other field of their tables) are pure functions of its table definitions (`!tb`),
+//! version stamps (`!cv`) and field definitions (`!fd`). They are kept whole
 //! under the catalog epoch, on the same contract as the listings above: a write of a table
 //! definition marks the writing transaction as having changed the catalog, a stamp writes `!cv`
 //! and counts, and a write of a field marks it.
@@ -154,6 +155,7 @@ enum Key {
 	IndexShapes(u64, u64, NamespaceId, DatabaseId, TableName, IndexId),
 	CatalogState(u64, NamespaceId, DatabaseId),
 	ReferenceTargets(u64, NamespaceId, DatabaseId),
+	ReferenceFields(u64, NamespaceId, DatabaseId),
 	// LYNX PATCH (t_f293ff7b1907): a value derived from a database's catalog alone.
 	Derived(u64, NamespaceId, DatabaseId, &'static str),
 }
@@ -175,6 +177,7 @@ impl Key {
 			| Self::Views(e, ..)
 			| Self::CatalogState(e, ..)
 			| Self::ReferenceTargets(e, ..)
+			| Self::ReferenceFields(e, ..)
 			| Self::Derived(e, ..) => (*e, None),
 			Self::OnlineIndex(e, b, ..) | Self::IndexShapes(e, b, ..) => (*e, Some(*b)),
 		}
@@ -202,6 +205,9 @@ pub(crate) enum Lookup<'a> {
 	CatalogState(u64, NamespaceId, DatabaseId),
 	/// Which tables the `REFERENCE` fields of a database can target.
 	ReferenceTargets(u64, NamespaceId, DatabaseId),
+	/// The `REFERENCE` fields of every table of a database, compiled, and no other field
+	/// ([`crate::tx::ReferenceFields`]).
+	ReferenceFields(u64, NamespaceId, DatabaseId),
 	// LYNX PATCH (t_f293ff7b1907):
 	/// A value a caller derives from the catalog of a database alone, under the name the caller
 	/// keeps it by ([`crate::tx::Transaction::keep_derived`]).
@@ -225,6 +231,7 @@ impl Lookup<'_> {
 			| Self::Views(e, ..)
 			| Self::CatalogState(e, ..)
 			| Self::ReferenceTargets(e, ..)
+			| Self::ReferenceFields(e, ..)
 			| Self::Derived(e, ..) => (*e, None),
 			Self::OnlineIndex(e, b, ..) | Self::IndexShapes(e, b, ..) => (*e, Some(*b)),
 		}
@@ -253,7 +260,8 @@ impl Equivalent<Key> for Lookup<'_> {
 			}
 			(Self::Tables(e, ns, db), Key::Tables(ke, kns, kdb))
 			| (Self::CatalogState(e, ns, db), Key::CatalogState(ke, kns, kdb))
-			| (Self::ReferenceTargets(e, ns, db), Key::ReferenceTargets(ke, kns, kdb)) => {
+			| (Self::ReferenceTargets(e, ns, db), Key::ReferenceTargets(ke, kns, kdb))
+			| (Self::ReferenceFields(e, ns, db), Key::ReferenceFields(ke, kns, kdb)) => {
 				e == ke && ns == kns && db == kdb
 			}
 			(
@@ -294,6 +302,7 @@ impl From<Lookup<'_>> for Key {
 			}
 			Lookup::CatalogState(e, ns, db) => Key::CatalogState(e, ns, db),
 			Lookup::ReferenceTargets(e, ns, db) => Key::ReferenceTargets(e, ns, db),
+			Lookup::ReferenceFields(e, ns, db) => Key::ReferenceFields(e, ns, db),
 			// LYNX PATCH (t_f293ff7b1907):
 			Lookup::Derived(e, ns, db, slot) => Key::Derived(e, ns, db, slot),
 		}
@@ -323,6 +332,14 @@ fn estimate(lookup: &Lookup<'_>, value: &dyn std::any::Any) -> u64 {
 		Lookup::CatalogState(..) => value
 			.downcast_ref::<crate::tx::DatabaseCatalogState>()
 			.map(|state| count(state.tables.len() + state.versions.len()) * weight::NAME),
+		Lookup::ReferenceFields(..) => {
+			value.downcast_ref::<crate::tx::ReferenceFields>().map(|read| {
+				read.tables
+					.iter()
+					.map(|(_, fields)| weight::NAME + count(fields.len()) * weight::FIELD)
+					.sum::<u64>()
+			})
+		}
 		Lookup::Table(..) | Lookup::TableById(..) => Some(weight::TABLE),
 		Lookup::Derived(..) => Some(weight::DERIVED),
 		Lookup::Namespace(..)

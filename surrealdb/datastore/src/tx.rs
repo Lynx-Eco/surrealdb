@@ -7527,7 +7527,10 @@ impl Transaction {
 	/// fields after a change to one table so reads that table's fields and the
 	/// two scans that identify the catalog of every table, which are held for
 	/// the transaction while it stamps no catalog version. The answer is held
-	/// for the transaction under the catalog state it was read in.
+	/// for the transaction under the catalog state it was read in, and kept
+	/// under the catalog epoch, where the transactions of the epoch read it
+	/// without reading any table's fields: it holds the compiled `REFERENCE`
+	/// fields alone, not the other fields of their tables.
 	#[inline(never)]
 	pub fn reference_fields(
 		&self,
@@ -7553,6 +7556,18 @@ impl Transaction {
 				return Ok(read);
 			}
 		}
+		// The answer another transaction of this catalog epoch read: the fields are a function of
+		// the catalog the epoch names, so a warm delete reads no table's field range.
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(kept) = shared.get::<ReferenceFields>(
+				&crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
+			) && (Arc::ptr_eq(&kept.state, &state) || *kept.state == *state)
+		{
+			if held {
+				self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&kept) as _));
+			}
+			return Ok(kept);
+		}
 		if let Some(previous) = previous
 			&& *previous.state == *state
 		{
@@ -7563,6 +7578,10 @@ impl Transaction {
 			if held {
 				self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&fields) as _));
 			}
+			self.keep_for_epoch(
+				|epoch| crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
+				&fields,
+			);
 			return Ok(fields);
 		}
 		let version_of = |state: &DatabaseCatalogState| -> HashMap<TableName, Uuid> {
@@ -7594,6 +7613,10 @@ impl Transaction {
 		if held {
 			self.cache.insert(qey, cache::tx::Entry::Any(Arc::clone(&fields) as _));
 		}
+		self.keep_for_epoch(
+			|epoch| crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
+			&fields,
+		);
 		Ok(fields)
 	}
 
