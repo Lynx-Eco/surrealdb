@@ -1242,6 +1242,9 @@ pub struct Transaction {
 	/// prints the version again from what it wrote
 	/// ([`Self::reprint_stamped_table`]).
 	stamped_tables: parking_lot::Mutex<HashMap<(NamespaceId, DatabaseId, TableName), Uuid>>,
+	/// The tables whose definitions this transaction has written since it last stamped them
+	/// ([`Self::has_unstamped_definitions`]).
+	unstamped: parking_lot::Mutex<UnstampedDefinitions>,
 	/// The indexes this transaction has written value shapes for
 	/// ([`Self::record_index_shapes`], [`Self::track_index_shapes`]), kept
 	/// until it ends: every rollback to a save point drops what the cache
@@ -1743,6 +1746,17 @@ struct SavePointMarks {
 	written: crate::triggers::WrittenMark,
 	/// The unseen-index registry as it stood when the save point opened.
 	unseen_indexes: Option<crate::unseen_indexes::UnseenIndexes>,
+	/// [`Transaction::unstamped`] as it stood when the save point opened.
+	unstamped: UnstampedDefinitions,
+}
+
+/// The tables whose definitions a transaction has written since it last stamped them with a
+/// catalog version; see [`Transaction::has_unstamped_definitions`].
+#[derive(Clone, Debug, Default)]
+struct UnstampedDefinitions {
+	tables: HashSet<(NamespaceId, DatabaseId, TableName)>,
+	/// Whether a range delete took definitions of tables it did not name. No stamp settles it.
+	wide: bool,
 }
 
 /// Whether a table's shared doc-ID space is safe for a new consumer to adopt.
@@ -3140,6 +3154,7 @@ impl Transaction {
 			catalog_touched: AtomicBool::new(false),
 			object_stamps: AtomicU64::new(0),
 			stamped_tables: Default::default(),
+			unstamped: Default::default(),
 			creations: Default::default(),
 			shaped_indexes: Default::default(),
 			doc_lookups: Default::default(),
@@ -5454,6 +5469,7 @@ impl Transaction {
 		let rng = rng.into_key_range();
 		if range_may_hold_definitions(&rng.start) {
 			self.touches_catalog();
+			self.range_leaves_unstamped(&rng.start);
 		}
 		// Whether or not the delete completes, it may have removed layouts the transaction holds.
 		let spans_layouts = self.begin_range_delete(&rng);
@@ -5562,6 +5578,7 @@ impl Transaction {
 		let rng = rng.into_key_range();
 		if range_may_hold_definitions(&rng.start) {
 			self.touches_catalog();
+			self.range_leaves_unstamped(&rng.start);
 		}
 		let spans_layouts = self.begin_range_delete(&rng);
 		let cleared = self.tr.clrr(rng).await;
@@ -5589,6 +5606,7 @@ impl Transaction {
 		let range = key.raw_range()?.into_key_range();
 		if range_may_hold_definitions(&range.start) {
 			self.touches_catalog();
+			self.range_leaves_unstamped(&range.start);
 		}
 		let spans_layouts = self.begin_range_delete(&range);
 		let cleared = self.tr.clrr(range).await;
@@ -6021,6 +6039,8 @@ impl Transaction {
 		if btree.is_empty() {
 			return Ok(TableIndexShapes::default());
 		}
+		// The version read between a definition and its stamp names the indexes as they were.
+		let cache = cache.filter(|_| !self.has_unstamped_definitions());
 		let (Some(cache), Some(version)) = (cache, self.catalog_version(ns, db, tb).await?) else {
 			return self.table_index_shapes_of(ns, db, tb, &btree).await;
 		};
@@ -6514,6 +6534,7 @@ impl Transaction {
 		};
 		self.set_key(&key, &version).await?;
 		self.stamped_tables.lock().insert((ns, db, tb.clone()), version.0);
+		self.unstamped.lock().tables.remove(&(ns, db, tb.clone()));
 		self.cache.insert(
 			cache::tx::Lookup::Cv(ns, db, tb.as_str()),
 			cache::tx::Entry::Any(Arc::new(Some(version.0))),
@@ -8131,6 +8152,41 @@ impl Transaction {
 		Ok(version.0)
 	}
 
+	/// Whether this transaction has written the definition of a table, or of one of its fields,
+	/// events, views or indexes, and has not stamped the table with a catalog version since.
+	///
+	/// A schema statement writes its definitions and then stamps the table, and what it runs in
+	/// between, as the backfill of a materialized reference does, reads the new definitions while
+	/// the table still answers the version that names the old ones. Anything kept for other
+	/// transactions under a version read there would name a state that version never had, and
+	/// would outlive the transaction if it is cancelled. Whoever keeps by catalog version keeps
+	/// nothing while this answers `true`.
+	///
+	/// It is conservative: a write that leaves a field as it was counts, as does one that fails,
+	/// until the table is stamped or a save point opened before the write is rolled back to.
+	pub fn has_unstamped_definitions(&self) -> bool {
+		let unstamped = self.unstamped.lock();
+		unstamped.wide || !unstamped.tables.is_empty()
+	}
+
+	/// Notes a write of a definition of `table`, or of a table that could not be named.
+	fn leaves_unstamped(&self, table: Option<(NamespaceId, DatabaseId, TableName)>) {
+		let mut unstamped = self.unstamped.lock();
+		match table {
+			Some(table) => {
+				unstamped.tables.insert(table);
+			}
+			None => unstamped.wide = true,
+		}
+	}
+
+	/// Notes the removal of the definitions a range starting at `start` may hold.
+	fn range_leaves_unstamped(&self, start: &[u8]) {
+		self.leaves_unstamped(
+			table_scoped_name_end(start).and_then(|end| table_of_scoped_key(start, end)),
+		);
+	}
+
 	/// The change a write of `val` at `key` makes to a catalog definition, or a deletion of `key`
 	/// when `val` is `None`, for [`Self::restamp_defined`] to follow once the write succeeds.
 	///
@@ -8158,8 +8214,14 @@ impl Transaction {
 		val: Option<&[u8]>,
 		prior: Option<Option<&[u8]>>,
 	) -> OutOfLine<impl Future<Output = Result<Option<Defined>>>> {
-		if root_definition_at(key) || table_scoped_definition_at(key) {
+		let scoped = table_scoped_tag(key);
+		if root_definition_at(key) || scoped.is_some_and(|(_, tag)| moves_catalog_epoch(tag)) {
 			self.touches_catalog();
+		}
+		if let Some((end, tag)) = scoped
+			&& (moves_catalog_epoch(tag) || tag == *b"!ix")
+		{
+			self.leaves_unstamped(table_of_scoped_key(key, end));
 		}
 		OutOfLine::new(self.changed_definition_body(key, val, prior))
 	}
@@ -8190,6 +8252,7 @@ impl Transaction {
 			// A table's definition may be rewritten without a new catalog
 			// version, as a live query's registration rewrites it.
 			self.touches_catalog();
+			self.leaves_unstamped(Some(table.clone()));
 			return Ok(Some(Defined::Table(TableChange {
 				table,
 				stamped,
@@ -12473,6 +12536,7 @@ impl Transaction {
 			catalog_touched: AtomicBool::new(self.catalog_touched.load(Ordering::Acquire)),
 			object_stamps: AtomicU64::new(self.catalog_object_stamps()),
 			stamped_tables: Default::default(),
+			unstamped: parking_lot::Mutex::new(self.unstamped.lock().clone()),
 			creations: Default::default(),
 			shaped_indexes: Default::default(),
 			doc_lookups: Default::default(),
@@ -12692,6 +12756,7 @@ impl Transaction {
 			mutations: self.tr.write_mutations(),
 			written: self.tr.written.lock().mark(),
 			unseen_indexes: self.unseen_indexes.get().map(|u| u.lock().clone()),
+			unstamped: self.unstamped.lock().clone(),
 		});
 		Ok(())
 	}
@@ -12794,6 +12859,7 @@ impl Transaction {
 		let provisional = marks.map(|marks| {
 			self.tr.restore_write_mutations(marks.mutations);
 			self.tr.written.lock().restore(marks.written);
+			*self.unstamped.lock() = marks.unstamped;
 			if let Some(registry) = self.unseen_indexes.get() {
 				stale_unseen = Some(std::mem::replace(
 					&mut *registry.lock(),
@@ -14663,6 +14729,8 @@ impl Transaction {
 			None => None,
 		};
 		stored.cache_lives_ts = uuid::Uuid::now_v7();
+		let table = (ns, db, tb.clone());
+		let was_unstamped = self.unstamped.lock().tables.contains(&table);
 		self.set_key(&key, &stored).await?;
 		// The registration changes no catalog state, so a version that named
 		// the table's state before it names it after: it is printed again
@@ -14672,6 +14740,9 @@ impl Transaction {
 			let reprinted = CatalogVersion::stamped(version, stored.as_deref());
 			let _changed = self.reserve_write_slot()?;
 			self.tr.set(version_key.encode_key()?, reprinted.kv_encode_value()?).await?;
+			if !was_unstamped {
+				self.unstamped.lock().tables.remove(&table);
+			}
 		}
 		// Every cached view of this table carries a stale `cache_lives_ts`:
 		// the by-id and by-name definitions, the database's table list, and the
@@ -18538,22 +18609,45 @@ fn table_scoped_name_end(key: &[u8]) -> Option<usize> {
 	}
 }
 
-/// Whether `key` is a definition under a table that moves the catalog epoch when written: a
+/// Whether a definition stored under a table with `tag` moves the catalog epoch when written: a
 /// field (`!fd`), an event (`!ev`) or the registration of a view reading the table (`!ft`).
 /// Every write of one marks the transaction as having changed the catalog, so what it reads
 /// of the table's fields, events and views afterwards is read from the transaction, never from
 /// the epoch.
-fn table_scoped_definition_at(key: &[u8]) -> bool {
+fn moves_catalog_epoch(tag: [u8; 3]) -> bool {
+	matches!(&tag, b"!fd" | b"!ev" | b"!ft")
+}
+
+/// The offset just past the name of the table `key` is stored under, and the tag after it, or
+/// `None` for a key that is not stored under a table or has no tag.
+fn table_scoped_tag(key: &[u8]) -> Option<(usize, [u8; 3])> {
 	// A key shorter than the shortest definition under a table (`/*{ns}*{db}*` and a one byte
 	// name, its terminator and a tag), or one with no table header, is rejected on fixed bytes
 	// before the name is walked.
 	if key.len() < 17 || key.get(11) != Some(&b'*') {
-		return false;
+		return None;
 	}
-	let Some(at) = table_scoped_name_end(key) else {
-		return false;
-	};
-	matches!(key.get(at..at.saturating_add(3)), Some(b"!fd" | b"!ev" | b"!ft"))
+	let at = table_scoped_name_end(key)?;
+	let tag = key.get(at..at.checked_add(3)?)?.try_into().ok()?;
+	Some((at, tag))
+}
+
+/// The table a table-scoped key names, where `end` is the offset just past its name
+/// ([`table_scoped_name_end`]).
+fn table_of_scoped_key(key: &[u8], end: usize) -> Option<(NamespaceId, DatabaseId, TableName)> {
+	let ns = u32::from_be_bytes(key.get(2..6)?.try_into().ok()?);
+	let db = u32::from_be_bytes(key.get(7..11)?.try_into().ok()?);
+	let mut name = Vec::with_capacity(end.saturating_sub(13));
+	let mut bytes = key.get(12..end.checked_sub(1)?)?.iter();
+	while let Some(&byte) = bytes.next() {
+		// A byte below 2 is written after a one byte escape.
+		name.push(if byte == 0x01 {
+			*bytes.next()?
+		} else {
+			byte
+		});
+	}
+	Some((NamespaceId(ns), DatabaseId(db), TableName::from(std::str::from_utf8(&name).ok()?)))
 }
 
 /// Whether a range starting at `start` may hold definitions under a table: it starts at the
@@ -23161,7 +23255,9 @@ mod table_definition_key_tests {
 
 	use surrealdb_kvs::key::{AnyRange, KVKey, KVSubspace, RawRange};
 
-	use super::{range_may_hold_definitions, table_scoped_definition_at};
+	use super::{
+		moves_catalog_epoch, range_may_hold_definitions, table_of_scoped_key, table_scoped_tag,
+	};
 	use crate::catalog::{DatabaseId, NamespaceId};
 	use crate::key::schema::{
 		DbRoot, EventKey, EventPrefix, FieldKey, FieldPrefix, ForeignTableKey, ForeignTablePrefix,
@@ -23268,7 +23364,9 @@ mod table_definition_key_tests {
 				.unwrap(),
 			];
 			for key in keys {
-				assert!(table_scoped_definition_at(&key), "{tb:?}: {key:?}");
+				let (end, tag) = table_scoped_tag(&key).unwrap();
+				assert!(moves_catalog_epoch(tag), "{tb:?}: {key:?}");
+				assert_eq!(table_of_scoped_key(&key, end), Some((NS, DB, tb.clone())), "{key:?}");
 			}
 		}
 	}
@@ -23319,7 +23417,10 @@ mod table_definition_key_tests {
 				.unwrap(),
 			];
 			for key in &keys {
-				assert!(!table_scoped_definition_at(key), "{tb:?}: {key:?}");
+				assert!(
+					!table_scoped_tag(key).is_some_and(|(_, tag)| moves_catalog_epoch(tag)),
+					"{tb:?}: {key:?}"
+				);
 			}
 			// A range of records, or of the layouts or index definitions, holds none.
 			let records = &keys[0];

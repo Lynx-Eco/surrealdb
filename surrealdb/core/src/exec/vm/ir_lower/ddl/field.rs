@@ -473,17 +473,7 @@ impl Ddl<'_, '_> {
 			let generation = self.constant(Value::from(next_gen))?;
 			self.set_field(tb, "graph_inline_gen", generation)?;
 		}
-		self.store(StoreInstr::Lock {
-			route: RouteId::named("TableKey"),
-			key: tb_key,
-		});
-		self.store(StoreInstr::Put {
-			route: RouteId::named("TableKey"),
-			key: tb_key,
-			ty: TypeId::named("StoredTableDefinition"),
-			value: tb,
-		});
-		self.stamp(ns, db, table_name)?;
+		// The last stamp of the table follows every write of its definitions.
 		for (path, value) in nested {
 			let path = self.constant(Value::String(path.into()))?;
 			let key =
@@ -497,6 +487,17 @@ impl Ddl<'_, '_> {
 				value,
 			});
 		}
+		self.store(StoreInstr::Lock {
+			route: RouteId::named("TableKey"),
+			key: tb_key,
+		});
+		self.store(StoreInstr::Put {
+			route: RouteId::named("TableKey"),
+			key: tb_key,
+			ty: TypeId::named("StoredTableDefinition"),
+			value: tb,
+		});
+		self.stamp(ns, db, table_name)?;
 		self.store(StoreInstr::ClearCache);
 		self.answer_none()
 	}

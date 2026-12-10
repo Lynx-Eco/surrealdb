@@ -939,3 +939,169 @@ async fn a_delete_of_an_evaluated_target_keeps_no_other_tables_schema() {
 	);
 	reader.cancel().await.expect("cancelled");
 }
+
+/// Runs `sql` in `txn`, a transaction the test finishes.
+async fn run_in(ds: &Datastore, session: &Session, txn: &Arc<crate::kvs::Transaction>, sql: &str) {
+	let mut request = crate::kvs::QueryRequest::new(sql, session);
+	request.transaction = Some(Arc::clone(txn));
+	for response in ds.run(request).await.expect("the request runs") {
+		response.result.unwrap_or_else(|e| panic!("{sql}: {e}"));
+	}
+}
+
+/// The names a compilation that read `table` takes from the context, as a new transaction
+/// resolves them through the kept units.
+async fn resolved_names(ds: &Datastore, table: &str) -> String {
+	let txn = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let ctx = ds.setup_ctx().expect("ctx").freeze();
+	let names =
+		super::units::ContextDeps::resolve(&txn, &reads_of(&txn, table).await, &ctx, [].into())
+			.await
+			.expect("the names resolve");
+	txn.cancel().await.expect("cancelled");
+	format!("{names:?}")
+}
+
+/// A recording of one read of `table`.
+async fn reads_of(
+	txn: &crate::kvs::Transaction,
+	table: &str,
+) -> crate::kvs::catalog_reads::CatalogReads {
+	let (ns, db) = ids(txn).await;
+	let mut reads = crate::kvs::catalog_reads::CatalogReads::default();
+	reads.tables.insert((ns, db, TableName::from(table)));
+	reads
+}
+
+/// Between a write of a table's field and the stamp that follows it, the table still answers the
+/// version that names the fields as they were. What is resolved there is kept for no other
+/// transaction, so a transaction cancelled there leaves that version's names whole.
+#[tokio::test]
+async fn nothing_is_kept_by_version_between_a_definition_and_its_stamp() {
+	use crate::exec::catalog_deps::CatalogDeps;
+	use crate::exec::vm::units::ContextDeps;
+
+	let db = TestDb::quiescent(
+		"DEFINE TABLE plain SCHEMAFULL; DEFINE FIELD f ON plain VALUE $value + $floor;",
+		false,
+	)
+	.await;
+	let ds = db.datastore();
+	let plain = TableName::from("plain");
+	let writer = ds.transaction(TransactionType::Write).await.expect("a transaction");
+	let reads = reads_of(&writer, "plain").await;
+	let (ns, db_id) = ids(&writer).await;
+	let stamped = writer.catalog_version(ns, db_id, &plain).await.expect("read").expect("stamped");
+	assert!(!writer.has_unstamped_definitions());
+
+	writer.new_save_point().await.expect("a save point");
+	writer
+		.del_key(&crate::key::schema::FieldKey {
+			ns,
+			db: db_id,
+			tb: std::borrow::Cow::Borrowed(&plain),
+			fd: std::borrow::Cow::Borrowed("f"),
+		})
+		.await
+		.expect("deleted");
+	writer.clear_cache();
+	assert_eq!(
+		writer.catalog_version(ns, db_id, &plain).await.expect("read"),
+		Some(stamped),
+		"the table answers the version of the field it no longer has"
+	);
+	assert!(writer.has_unstamped_definitions());
+	assert!(CatalogDeps::resolve(&writer, &reads).await.is_none(), "nothing is kept by version");
+	let ctx = ds.setup_ctx().expect("ctx").freeze();
+	let names = ContextDeps::resolve(&writer, &reads, &ctx, [].into()).await.expect("resolved");
+	assert!(!format!("{names:?}").contains("floor"), "the transaction reads its own fields");
+
+	writer.rollback_to_save_point().await.expect("rolled back");
+	assert!(!writer.has_unstamped_definitions(), "the rollback undid the write");
+	writer.cancel().await.expect("cancelled");
+	let names = resolved_names(ds, "plain").await;
+	assert!(names.contains("\"floor\""), "the committed version names `$floor`: {names}");
+}
+
+/// The definitions a write to a table applies are kept for other transactions under the stamps the
+/// table's definition carries, which a field written before them does not move: what a write loads
+/// there is kept for no other transaction.
+#[tokio::test]
+async fn a_write_keeps_no_definitions_before_their_table_is_stamped() {
+	let db = TestDb::quiescent(
+		"DEFINE TABLE plain SCHEMAFULL; DEFINE FIELD f ON plain TYPE int;",
+		false,
+	)
+	.await;
+	let ds = db.datastore();
+	let plain = TableName::from("plain");
+	let loaded = async |txn: &Arc<crate::kvs::Transaction>| {
+		let mut ctx = ds.setup_ctx().expect("ctx");
+		ctx.set_transaction(Arc::clone(txn));
+		let ctx = ctx.freeze();
+		let parent = crate::doc::NsDbCtx {
+			ns: txn.get_ns_by_name("test", None).await.expect("read").expect("defined"),
+			db: txn.get_db_by_name("test", "test", None).await.expect("read").expect("defined"),
+		};
+		let (ns, db) = (parent.ns.namespace_id, parent.db.database_id);
+		let tb = txn.get_tb(ns, db, &plain, None).await.expect("read").expect("defined");
+		let loaded = crate::doc::NsDbTbMutCtx::load(&ctx, &parent, tb, &plain, None).await;
+		loaded.expect("loaded").fields.len()
+	};
+	let writer = ds.transaction(TransactionType::Write).await.expect("a transaction");
+	let (ns, db_id) = ids(&writer).await;
+	writer
+		.del_key(&crate::key::schema::FieldKey {
+			ns,
+			db: db_id,
+			tb: std::borrow::Cow::Borrowed(&plain),
+			fd: std::borrow::Cow::Borrowed("f"),
+		})
+		.await
+		.expect("deleted");
+	writer.clear_cache();
+	let in_flight = loaded(&writer).await;
+	writer.cancel().await.expect("cancelled");
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	assert_eq!(loaded(&reader).await, in_flight + 1, "a later write applies the committed field");
+	reader.cancel().await.expect("cancelled");
+}
+
+/// Every schema statement stamps each table it changes after its last write of the table's
+/// definitions, so a transaction keeps what it compiles again once the statement is done.
+#[tokio::test]
+async fn a_schema_statement_leaves_no_definition_unstamped() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner().with_rt(true));
+	let writer = ds.transaction(TransactionType::Write).await.expect("a transaction");
+	for sql in [
+		"DEFINE TABLE made SCHEMAFULL",
+		"DEFINE FIELD a ON made TYPE string",
+		"DEFINE FIELD OVERWRITE a ON made TYPE string DEFAULT 'x'",
+		"DEFINE FIELD list ON made TYPE array<array<int>>",
+		"LET $f = 'evaluated'; DEFINE FIELD $f ON made TYPE array<int>",
+		"DEFINE FIELD one ON unseen TYPE array<int>",
+		"ALTER FIELD a ON made TYPE option<string>",
+		"REMOVE FIELD list ON made",
+		"DEFINE EVENT e ON made WHEN $event = 'CREATE' THEN { CREATE log SET at = 2 }",
+		"ALTER EVENT e ON made COMMENT 'e'",
+		"REMOVE EVENT e ON made",
+		"DEFINE INDEX i ON made FIELDS a",
+		"REBUILD INDEX i ON made",
+		"ALTER INDEX i ON made COMMENT 'i'",
+		"REMOVE INDEX i ON made",
+		"DEFINE TABLE seen AS SELECT a FROM made",
+		"CREATE made:1 SET a = 'x', evaluated = []",
+		"DEFINE TABLE OVERWRITE seen AS SELECT a, id AS made FROM made",
+		"REMOVE TABLE seen",
+		"ALTER TABLE made SCHEMALESS",
+		"DEFINE TABLE OVERWRITE made SCHEMALESS",
+		"DEFINE FIELD maker ON made TYPE option<record<person>> REFERENCE",
+		"LIVE SELECT * FROM made",
+		"REMOVE TABLE made",
+	] {
+		run_in(ds, &owner, &writer, sql).await;
+		assert!(!writer.has_unstamped_definitions(), "{sql}");
+	}
+	writer.cancel().await.expect("cancelled");
+}

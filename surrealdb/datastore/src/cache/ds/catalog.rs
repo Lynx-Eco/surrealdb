@@ -184,6 +184,9 @@ impl TableSnapshot {
 		table: &TableName,
 	) -> Result<Arc<Self>> {
 		let version = txn.catalog_version(ns, db, table).await?;
+		// Between a definition and its stamp the version and the definition the snapshot is
+		// keyed by are those of the state before the write, and the lists are read as written.
+		let cache = cache.filter(|_| !txn.has_unstamped_definitions());
 		let Some(cache) = cache else {
 			let definition = txn.get_tb(ns, db, table, None).await?;
 			return Ok(Arc::new(Self::load(txn, ns, db, table, definition, version).await?));
@@ -729,6 +732,54 @@ mod tests {
 				.is_some(),
 			"the private entry is still in the cache, keyed by a version nobody can read"
 		);
+	}
+
+	/// A transaction that has written a field and not yet stamped its table
+	/// reads the version the table had before the write. What it loads there is
+	/// its own: the committed version keeps naming the committed fields, also
+	/// for a table with no version, which its definition's content keys.
+	#[tokio::test]
+	async fn a_load_before_the_stamp_is_never_served() {
+		for unstamped in [false, true] {
+			let store = Store::new().await;
+			store.define_table("person", 1).await;
+			let person = TableName::from("person");
+			if unstamped {
+				let tx = store.write().await;
+				let key = crate::key::schema::CatalogVersionKey {
+					ns: NS,
+					db: DB,
+					tb: Cow::Borrowed(&person),
+				};
+				tx.del_key(&key).await.unwrap();
+				tx.commit().await.unwrap();
+			}
+			let tx = store.write().await;
+			let version = tx.catalog_version(NS, DB, &person).await.unwrap();
+			assert_eq!(version.is_none(), unstamped);
+			let secret = field("person", "secret");
+			let key = crate::key::schema::FieldKey {
+				ns: NS,
+				db: DB,
+				tb: Cow::Borrowed(&person),
+				fd: Cow::Borrowed("secret"),
+			};
+			tx.set_key(&key, &secret.to_stored()).await.unwrap();
+			let private = CatalogSnapshot::for_tables(
+				Some(&store.cache),
+				&tx,
+				NS,
+				DB,
+				std::slice::from_ref(&person),
+			)
+			.await
+			.unwrap();
+			assert_eq!(private.entry(&person).unwrap().version(), version, "not stamped yet");
+			assert_eq!(field_names(&private, "person"), ["secret"], "it reads its own field");
+			tx.cancel().await.unwrap();
+			let later = store.snapshot(&["person"]).await;
+			assert!(field_names(&later, "person").is_empty(), "it was cancelled");
+		}
 	}
 
 	/// A table a snapshot does not hold is obtained and added, and the entry

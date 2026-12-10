@@ -87,3 +87,60 @@ async fn a_warm_write_reads_no_catalog_range_and_no_index_shape() {
 	let mappings = trace.iter().filter(|(c, k)| *c == Class::Get && k.contains("!dj")).count();
 	assert!(mappings <= 1, "a delete reads the record's doc-ID mapping at most once: {trace:?}");
 }
+
+/// A unit compiled under a context depends on the values of the names the clauses of every
+/// table its compilation read refer to, and a write whose target it cannot name reads every
+/// table: inside an event, `$before` and `$value` take a new value for each record, so each
+/// record resolves those names again. They are collected from a table's fields once for each
+/// catalog version of the table, not read from the store again for each resolution, and a
+/// definition that changes the fields restamps the version, so the next resolution collects
+/// them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_s_context_names_are_read_once_per_catalog_version() {
+	use std::collections::BTreeSet;
+
+	use crate::exec::vm::units::ContextDeps;
+	use crate::kvs::TransactionType;
+	use crate::kvs::catalog_reads::CatalogReads;
+
+	let stats = LatencyStats::new();
+	let ds = Datastore::builder()
+		.without_maintenance_tasks()
+		.build_with_factory_path("memory", LatencyComposer(Arc::clone(&stats)))
+		.await
+		.unwrap();
+	let ses = Session::owner().with_ns("t").with_db("t");
+	ds.execute("DEFINE NAMESPACE t; DEFINE DATABASE t;", &ses, None).await.unwrap();
+	run(&ds, &ses, "DEFINE TABLE other SCHEMAFULL; DEFINE FIELD f ON other VALUE $value;").await;
+	let reads = CatalogReads {
+		named_tables: BTreeSet::from([("t".to_owned(), "t".to_owned(), "other".into())]),
+		..CatalogReads::default()
+	};
+	let ctx = ds.setup_ctx().unwrap().freeze();
+	// Resolves the names twice in one write transaction, and the field reads it made.
+	let resolve = || async {
+		let txn = ds.transaction(TransactionType::Write).await.unwrap();
+		stats.reset();
+		stats.set_enabled(true);
+		stats.set_tracing(true);
+		let first = ContextDeps::resolve(&txn, &reads, &ctx, BTreeSet::new()).await;
+		let second = ContextDeps::resolve(&txn, &reads, &ctx, BTreeSet::new()).await;
+		stats.set_enabled(false);
+		txn.cancel().await.unwrap();
+		let fields = stats
+			.take_trace()
+			.into_iter()
+			.filter(|e| e.key.contains("!fd") && !matches!(e.class, Class::BlindWrite))
+			.count();
+		assert_eq!(first, second, "one transaction resolves the same names twice");
+		(format!("{:?}", first.expect("the names resolve")), fields)
+	};
+	let (names, fields) = resolve().await;
+	assert!(names.contains("\"value\"") && !names.contains("\"before\""), "{names}");
+	assert!(fields <= 1, "the field list is read once, not once per resolution: {fields}");
+	let (_, fields) = resolve().await;
+	assert_eq!(fields, 0, "an unchanged table's names are not read again");
+	run(&ds, &ses, "DEFINE FIELD g ON other VALUE $before;").await;
+	let (names, _) = resolve().await;
+	assert!(names.contains("\"value\"") && names.contains("\"before\""), "{names}");
+}
