@@ -58,6 +58,8 @@ mod definer_rights_test;
 mod let_memory_test;
 #[cfg(all(test, feature = "kv-mem"))]
 mod live_notification_test;
+#[cfg(all(test, feature = "kv-mem"))]
+mod live_queue_bound_test;
 #[cfg(test)]
 mod read_only_test;
 #[cfg(all(test, feature = "kv-mem"))]

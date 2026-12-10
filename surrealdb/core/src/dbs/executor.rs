@@ -768,7 +768,7 @@ impl FlushOnCommit {
 impl CommitAction for FlushOnCommit {
 	fn run(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
 		crate::exec::vm::out_of_line_boxed(|| async move {
-			flush_live_query_notifications(self.0);
+			flush_live_query_notifications(self.0).wait_for_room().await;
 		})
 	}
 
@@ -1481,7 +1481,12 @@ pub(crate) fn session_info_of(session_value: &Value) -> Arc<crate::exec::context
 /// queued behind [`FlushOnCommit`] — such as a `KILL`'s [`crate::dbs::SendKill`] — still holds a
 /// handle to the broker, and what it sends afterwards is forwarded directly behind everything
 /// flushed here.
-pub(crate) fn flush_live_query_notifications(mut prepared: PreparedBroker) {
+///
+/// Answers the broker the notifications were queued on. The committing caller then awaits its
+/// [`OrderedBroker::wait_for_room`] before its statement answers, so that under the datastore's
+/// live-query queue bound a commit that publishes waits for the subscribers to drain.
+#[must_use = "a publishing commit waits for room on the broker before it answers"]
+pub(crate) fn flush_live_query_notifications(mut prepared: PreparedBroker) -> Arc<OrderedBroker> {
 	if let Some(recheck) = prepared.recheck.take() {
 		crate::dbs::live_recheck::spawn(
 			recheck,
@@ -1489,6 +1494,7 @@ pub(crate) fn flush_live_query_notifications(mut prepared: PreparedBroker) {
 		);
 	}
 	prepared.broker.flush();
+	Arc::clone(&prepared.delivery)
 }
 
 /// Install a fresh [`StatementCounters`] and the statement clock on `ctx` for the next top-level
@@ -1765,7 +1771,7 @@ impl Executor {
 		let receiver = Self::flush_with_commit(txn, receiver).await;
 		commit_statement(txn).await?;
 		if let Some(prepared) = receiver {
-			flush_live_query_notifications(prepared);
+			flush_live_query_notifications(prepared).wait_for_room().await;
 		}
 		Ok(())
 	}
@@ -5225,7 +5231,7 @@ impl Executor {
 					} else {
 						// Successfully commited. everything is fine.
 						if let Some(prepared) = receiver {
-							flush_live_query_notifications(prepared);
+							flush_live_query_notifications(prepared).wait_for_room().await;
 						}
 
 						// COMMIT returns NONE
