@@ -12,7 +12,7 @@ use futures::channel::oneshot;
 use futures::{Stream, StreamExt};
 use rand::Rng;
 use surrealdb_datastore::close::{
-	ActionScope, AfterCommitDeadline, AfterCommitWaits, CommitAction,
+	ActionScope, AfterActionsWait, AfterCommitDeadline, AfterCommitWaits, CommitAction,
 };
 use surrealdb_expr::parser::{BeginOptions, IsolationLevel, Staleness, TopLevelExpr};
 use surrealdb_strand::Strand;
@@ -740,9 +740,20 @@ impl FlushOnCommit {
 
 impl CommitAction for FlushOnCommit {
 	fn run(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-		crate::exec::vm::out_of_line_boxed(|| async move {
-			flush_live_query_notifications(self.0).wait_for_room().await;
+		Box::pin(async move {
+			drop(flush_live_query_notifications(self.0));
 		})
+	}
+
+	/// Queues the notifications, and owes the committer the wait for room on
+	/// the live-query queues when it queued any: the transaction awaits it once
+	/// every commit action has run and its triggers have notified, so a `KILL`'s
+	/// notification, a definition hold's release and the triggers never wait
+	/// on a subscriber, and a committer that stops waiting skips only the wait.
+	fn run_then_wait(
+		self: Box<Self>,
+	) -> Pin<Box<dyn Future<Output = Option<AfterActionsWait>> + Send>> {
+		Box::pin(async move { flush_live_query_notifications(self.0).into_wait() })
 	}
 
 	/// Flushes the whole batch's notifications once the transaction commits.
@@ -1332,11 +1343,12 @@ pub(crate) fn install_broker(
 /// outlives the commit may still hold a sender — a `KILL` queues its notification for after the
 /// commit — and what it sends later is queued as it arrives, behind everything queued here.
 ///
-/// Answers the broker the notifications were queued on. The committing caller then awaits its
-/// [`OrderedBroker::wait_for_room`] before its statement answers, so that under the datastore's
-/// live-query queue bound a commit that publishes waits for the subscribers to drain.
+/// Answers what was queued ([`Flushed`]). The committing caller then awaits its
+/// [`Flushed::wait_for_room`] before its statement answers, so that under the datastore's
+/// live-query queue bound a commit that published waits for the subscribers to drain; a commit
+/// that queued nothing here waits for nobody.
 #[must_use = "a publishing commit waits for room on the broker before it answers"]
-pub(crate) fn flush_live_query_notifications(prepared: PreparedBroker) -> Arc<OrderedBroker> {
+pub(crate) fn flush_live_query_notifications(prepared: PreparedBroker) -> Flushed {
 	let PreparedBroker {
 		receiver,
 		delivery,
@@ -1348,19 +1360,51 @@ pub(crate) fn flush_live_query_notifications(prepared: PreparedBroker) -> Arc<Or
 	// Read before draining: once every sender is gone nothing more can arrive,
 	// so the drain below takes everything there will ever be.
 	let closed = receiver.is_closed();
+	let mut published = false;
 	while let Ok(item) = receiver.try_recv() {
 		delivery.enqueue(item);
+		published = true;
 	}
+	let flushed = Flushed {
+		delivery: published.then(|| Arc::clone(&delivery)),
+	};
 	if closed {
-		return delivery;
+		return flushed;
 	}
-	let late = Arc::clone(&delivery);
 	common::rt::spawn_detached(async move {
 		while let Ok(item) = receiver.recv().await {
-			late.enqueue(item);
+			delivery.enqueue(item);
 		}
 	});
-	delivery
+	flushed
+}
+
+// LYNX PATCH (memory plan b5, item 8).
+/// What [`flush_live_query_notifications`] queued for one commit: the broker it
+/// queued on when it queued at least one notification. A late notification
+/// (one a context that outlives the commit sends afterwards) is queued without
+/// a wait.
+pub(crate) struct Flushed {
+	delivery: Option<Arc<OrderedBroker>>,
+}
+
+impl Flushed {
+	/// Wait for room on the live-query queues when this commit queued a
+	/// notification ([`OrderedBroker::wait_for_room`]); at once otherwise, so a
+	/// write that published nothing never waits at a subscriber's pace.
+	pub(crate) async fn wait_for_room(&self) {
+		if let Some(delivery) = &self.delivery {
+			delivery.wait_for_room().await;
+		}
+	}
+
+	/// The wait as one the transaction awaits after its commit actions and
+	/// triggers ([`CommitAction::run_then_wait`]); none when this commit queued
+	/// nothing.
+	fn into_wait(self) -> Option<AfterActionsWait> {
+		let delivery = self.delivery?;
+		Some(Box::pin(async move { delivery.wait_for_room().await }))
+	}
 }
 
 /// Install a fresh [`StatementCounters`] and the statement clock on `ctx` for the next top-level
