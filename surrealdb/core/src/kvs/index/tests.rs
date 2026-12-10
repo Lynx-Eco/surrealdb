@@ -13032,6 +13032,10 @@ async fn assert_a_lapsed_build_whose_basis_the_catalog_describes_stays_online(
 	let (ns, db, table, ix) = get_table_index(&ds, "t", "hx").await?;
 	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
 
+	// The keeper heartbeats, as on a store other processes write: on one this
+	// process writes alone a live keeper's owner never lapses here, and the
+	// lapse below stands for a keeper that stopped.
+	let _cadence = super::builder::statement_heartbeat::set(ds.id(), Duration::from_secs(15));
 	let txn = build_index_inside_an_open_statement_transaction(
 		&ds,
 		&session,
