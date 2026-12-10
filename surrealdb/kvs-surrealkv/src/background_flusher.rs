@@ -1,20 +1,24 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use parking_lot::{Condvar, Mutex};
-use surrealdb_kvs::err::{Error, Result};
+use parking_lot::Mutex;
 use surrealkv::Tree;
+use tokio::runtime::Runtime;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tracing::error;
 
 use super::TARGET;
+use crate::commit_marks::CommitMarks;
 
 /// Background flusher for periodically syncing the Write-Ahead Log (WAL) to disk.
 ///
-/// This component manages a dedicated background thread that periodically flushes and syncs
-/// SurrealKV's Write-Ahead Log to persistent storage at configurable intervals. It provides
-/// a trade-off between write performance and durability guarantees.
+/// A task on the runtime SurrealKV's own background tasks run on syncs SurrealKV's WAL and value
+/// log once an interval, when something was committed since the last sync that succeeded
+/// ([`CommitMarks`]); a tick on a store with nothing committed syncs nothing. The sync itself is
+/// blocking file I/O and runs on the shared blocking pool, as the commit pipeline's own syncs do,
+/// so the task holds a worker of the runtime only to decide.
 ///
 /// ## Configuration
 ///
@@ -26,78 +30,95 @@ use super::TARGET;
 ///
 /// When background flushing is enabled:
 /// - Transaction commits are written to the WAL in memory buffers
-/// - The background thread periodically flushes these buffers to disk
+/// - The background task periodically flushes and syncs these buffers to disk
 /// - **Data committed between flushes may be lost** in the event of a system crash or power failure
 /// - Write operations are faster due to reduced fsync overhead
 ///
-/// When enabled, this component provides loose durability guarantees. All committed transactions
-/// are persisted to disk, but the operating system may buffer the data in memory, and it may be
-/// lost in the event of a system crash or power failure. Full durability is only guaranteed
-/// once the data is flushed to disk at the specified interval.
+/// A commit is synced by the first tick after its commit call returned, or, for a commit whose
+/// caller stopped waiting for it, within the settling ticks of [`CommitMarks`]. The task holds the
+/// tree weakly: a datastore dropped without `shutdown` is not kept open by it, and the task ends
+/// on its next tick.
 pub(super) struct BackgroundFlusher {
-	/// Shared state for signalling shutdown to the background thread
-	notify: Arc<ShutdownSignal>,
-	/// Thread handle
-	handle: Mutex<Option<thread::JoinHandle<()>>>,
+	/// Shared state for signalling shutdown to the background task
+	stop: Arc<StopSignal>,
+	/// Task handle
+	handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-/// Shared state for signalling shutdown to the background thread
-struct ShutdownSignal {
+/// Shared state for signalling shutdown to the background task
+struct StopSignal {
 	flag: AtomicBool,
-	condvar: Condvar,
-	mutex: Mutex<()>,
+	notify: Notify,
+}
+
+impl StopSignal {
+	fn raise(&self) {
+		self.flag.store(true, Ordering::Release);
+		// A permit is kept when the task is not waiting, so its next wait ends at once.
+		self.notify.notify_one();
+	}
 }
 
 impl BackgroundFlusher {
-	/// Create a new background flusher.
-	pub fn new(db: Tree, interval: Duration) -> Result<Self> {
-		// Create a new shutdown notifier
-		let notify = Arc::new(ShutdownSignal {
+	/// Starts the flusher of `db` on `runtime`, syncing every `interval` when `marks` say a
+	/// commit is unsynced.
+	pub fn new(
+		runtime: &Runtime,
+		db: Weak<Tree>,
+		marks: Arc<CommitMarks>,
+		interval: Duration,
+	) -> Self {
+		let stop = Arc::new(StopSignal {
 			flag: AtomicBool::new(false),
-			condvar: Condvar::new(),
-			mutex: Mutex::new(()),
+			notify: Notify::new(),
 		});
-		// Clone the shutdown notifier
-		let signal = Arc::clone(&notify);
-		// Spawn the background flusher thread
-		let handle = thread::Builder::new()
-			.name("surrealkv-background-flusher".to_string())
-			.spawn(move || {
-				loop {
-					// Wait for the specified interval
-					let mut guard = signal.mutex.lock();
-					signal.condvar.wait_for(&mut guard, interval);
-					drop(guard);
-					// Check shutdown flag again after sleep
-					if signal.flag.load(Ordering::Relaxed) {
-						break;
-					}
-					// Flush the WAL to disk periodically
-					if let Err(err) = db.flush_wal(true) {
-						error!(target: TARGET, "Failed to flush WAL: {err}");
-					}
+		let signal = Arc::clone(&stop);
+		let handle = runtime.spawn(async move {
+			loop {
+				// Wait for the interval, or for the shutdown signal
+				let stopped =
+					tokio::time::timeout(interval, signal.notify.notified()).await.is_ok();
+				if stopped || signal.flag.load(Ordering::Acquire) {
+					break;
 				}
-			})
-			.map_err(|_| {
-				Error::Datastore("failed to spawn SurrealKV background flush thread".to_string())
-			})?;
-		// Create a new background flusher
-		Ok(Self {
-			notify,
+				// Nothing committed since the last sync that succeeded
+				let Some(seen) = marks.sync_due() else {
+					continue;
+				};
+				// The datastore was dropped without a shutdown
+				let Some(db) = db.upgrade() else {
+					break;
+				};
+				// Flush and sync the WAL and the value log, off the runtime's workers. The task
+				// keeps its own reference until the sync returns, so that a tree whose datastore
+				// was dropped meanwhile is dropped here, on a runtime that can close it, and not
+				// on the pool's thread.
+				let syncing = Arc::clone(&db);
+				match affinitypool::spawn(move || syncing.flush_wal(true)).await {
+					Ok(()) => marks.synced(seen),
+					Err(err) => error!(target: TARGET, "Failed to flush WAL: {err}"),
+				}
+				drop(db);
+			}
+		});
+		Self {
+			stop,
 			handle: Mutex::new(Some(handle)),
-		})
+		}
 	}
 
-	/// Shutdown the background flusher.
-	pub fn shutdown(&self) -> Result<()> {
-		// Signal shutdown
-		self.notify.flag.store(true, Ordering::Relaxed);
-		// Notify the background flusher thread
-		self.notify.condvar.notify_one();
-		// Wait for the background flusher thread to finish
-		if let Some(handle) = self.handle.lock().take() {
-			let _ = handle.join();
+	/// Shutdown the background flusher, waiting for a sync it is running to end.
+	pub async fn shutdown(&self) {
+		self.stop.raise();
+		let handle = self.handle.lock().take();
+		if let Some(handle) = handle {
+			let _ = handle.await;
 		}
-		Ok(())
+	}
+}
+
+impl Drop for BackgroundFlusher {
+	fn drop(&mut self) {
+		self.stop.raise();
 	}
 }

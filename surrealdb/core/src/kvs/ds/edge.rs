@@ -301,7 +301,7 @@ impl Datastore {
 				// Notifications go out only once the write is durable. A failed commit and a
 				// cancelled transaction drop the receiver without delivery.
 				if let Some(prepared) = receiver {
-					flush_live_query_notifications(prepared);
+					flush_live_query_notifications(prepared).wait_for_room().await;
 				}
 				Ok(value)
 			}

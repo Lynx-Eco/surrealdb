@@ -587,16 +587,34 @@ impl CommitTriggers {
 		self.changefeed_commit.notify_waiters();
 	}
 
+	// LYNX PATCH (t_2bc6669a5c74): a reservation leaving uncounted wakes too.
+	/// Move the count once, and wake every task waiting in
+	/// [`Self::changefeed_committed_after`], for a change-feed reservation of
+	/// this datastore that left the in-flight set without its commit being
+	/// counted after a read of the in-flight floor saw it
+	/// ([`crate::changefeed_inflight`]): it may have held back an entry a
+	/// reader was already woken for. Never waits.
+	pub(crate) fn changefeed_reservation_left(&self) {
+		self.changefeed_committed();
+	}
+
 	/// How many commits through this datastore have written change-feed
 	/// entries so far. The count moves once each such commit's storage commit
 	/// has returned successfully, so the entries it wrote are visible to a read
 	/// made after the count is seen to move.
 	///
+	/// It moves as well when a change-feed reservation of a transaction of
+	/// this datastore that a read of the in-flight floor saw leaves the set
+	/// without such a count (a commit that failed, a cancel, a dropped
+	/// transaction, a commit of live-query events alone, the end of an
+	/// abandoned commit's settle): an entry it held back below the floor may
+	/// have become readable.
+	///
 	/// A commit that fails, is cancelled, or is abandoned by its caller before
-	/// its storage commit returns moves nothing, even where the storage engine
-	/// still applies it; a reader that must see such a commit reads the feed on
-	/// a timer as well. Commits made by other processes, or by another datastore
-	/// over the same store, are not counted.
+	/// its storage commit returns is not counted as a commit, even where the
+	/// storage engine still applies it; a reader that must see such a commit
+	/// reads the feed on a timer as well. Commits made by other processes, or by
+	/// another datastore over the same store, are not counted.
 	pub fn changefeed_commits(&self) -> u64 {
 		self.changefeed_commits.load(Ordering::Acquire)
 	}

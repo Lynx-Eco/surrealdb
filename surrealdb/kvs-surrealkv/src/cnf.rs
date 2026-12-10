@@ -43,7 +43,26 @@ pub struct SurrealKvConfig {
 	/// the first datastore of the process to build the pool, and only when the operator has not
 	/// set `SURREAL_KVS_THREADPOOL_SIZE`; see `surrealdb_kvs::threadpool::initialise_with`.
 	pub threadpool_size: Option<usize>,
+	/// The worker threads of the process's SurrealKV background runtime (`surrealkv-background`,
+	/// key `surrealkv_background_workers`, default [`DEFAULT_BACKGROUND_WORKERS`], at least 1).
+	/// Applied by the first datastore of the process to build the runtime; native targets only.
+	///
+	/// The runtime polls three long-lived tasks of each tree: the commit pipeline's flusher, which
+	/// every commit waits on, the memtable flush and the level compaction, plus the interval
+	/// flusher of a datastore opened with `sync=<interval>`. The memtable flush and the compaction
+	/// run their merges inline and hold the worker that polls them until the merge ends; the
+	/// commit pipeline hands its writes and syncs to the blocking pool and holds a worker only
+	/// between them. So with three workers a flush and a compaction running at once still leave
+	/// one for the commit pipeline; with two or one, every commit waits behind a merge for as long
+	/// as it runs (no deadlock: every wait between these tasks is asynchronous). A count below
+	/// three saves threads at that cost and suits a store that writes little.
+	pub background_workers: usize,
 }
+
+/// The worker count of the SurrealKV background runtime when the configuration names none: one
+/// for each long-lived task of a tree (the commit pipeline's flusher, the memtable flush and the
+/// level compaction) and one for the interval flusher and the tasks of further trees.
+pub const DEFAULT_BACKGROUND_WORKERS: usize = 4;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -113,6 +132,7 @@ impl Default for SurrealKvConfig {
 			max_memtable_size: default_max_memtable_size(),
 			experimental_upgrade_from_3x: false,
 			threadpool_size: None,
+			background_workers: DEFAULT_BACKGROUND_WORKERS,
 		}
 	}
 }
@@ -185,7 +205,15 @@ impl Config for SurrealKvConfig {
 			.parse_key("surrealkv_block_cache_capacity", &mut self.block_cache_capacity)
 			.parse_key("surrealkv_max_memtable_size", &mut self.max_memtable_size)
 			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x)
-			.parse_key_option("kvs_threadpool_size", &mut self.threadpool_size);
+			.parse_key_option("kvs_threadpool_size", &mut self.threadpool_size)
+			.parse_key("surrealkv_background_workers", &mut self.background_workers);
+		if self.background_workers == 0 {
+			warn!(
+				target: "surrealdb::core::kvs::surrealkv",
+				"surrealkv_background_workers=0 is below the minimum of 1; using 1"
+			);
+			self.background_workers = 1;
+		}
 
 		if map.has_key("datastore_sync") {
 			map.parse_key("datastore_sync", &mut self.sync_mode);
@@ -320,6 +348,24 @@ mod test {
 		assert_eq!(map.load::<SurrealKvConfig>().threadpool_size, Some(2));
 		let map = ConfigMap::empty().with_key_value("kvs_threadpool_size", "two");
 		assert_eq!(map.load::<SurrealKvConfig>().threadpool_size, None);
+	}
+
+	/// WHY: an embedder sizes the background runtime through the config map (a phone runs fewer
+	/// workers than the default four); an absent or unreadable count keeps four, and zero is
+	/// raised to the floor of one, as a runtime with no worker would never poll a tree's tasks.
+	#[test]
+	fn test_surrealkv_config_background_workers() {
+		use super::DEFAULT_BACKGROUND_WORKERS;
+		assert_eq!(DEFAULT_BACKGROUND_WORKERS, 4);
+		assert_eq!(ConfigMap::empty().load::<SurrealKvConfig>().background_workers, 4);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "3");
+		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 3);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "1");
+		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 1);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "0");
+		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 1);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "many");
+		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 4);
 	}
 
 	#[test]

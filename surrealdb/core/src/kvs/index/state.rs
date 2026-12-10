@@ -185,6 +185,57 @@ pub(super) fn is_condition_not_met(err: &anyhow::Error) -> bool {
 	matches!(storage_error(err), Some(KvsError::TransactionConditionNotMet))
 }
 
+// LYNX PATCH (memory plan b5, #20): a published build's keeper on a store
+// this process writes alone commits no heartbeat.
+/// The owners of `Online` generations whose keeper runs in this process
+/// without heartbeating its ownership, as it does on a store this process
+/// writes alone, with how many keepers name each.
+///
+/// Nothing outside this process judges the lease of an owner on such a store,
+/// and this process judges an owner kept here by a live keeper as live
+/// whatever its heartbeat's age ([`online_owner_lapsed`],
+/// [`uncommitted_build_lapsed`]): its keeper stops only with its statement's
+/// transaction, with the build, or with the process, and the guard
+/// ([`UnbeatenKeeper`]) leaves the set with it. An owner left by a process that
+/// stopped is not in this process's set, so its lapse is judged by its lease.
+static UNBEATEN_KEEPERS: std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, usize>> =
+	std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Keeps `owner` in the set of owners kept here without heartbeat until it is
+/// dropped ([`keep_unbeaten`]).
+pub(super) struct UnbeatenKeeper(uuid::Uuid);
+
+/// Count `owner` as kept by a live keeper of this process that commits no
+/// heartbeat, until the returned guard is dropped.
+pub(super) fn keep_unbeaten(owner: uuid::Uuid) -> UnbeatenKeeper {
+	let mut kept = UNBEATEN_KEEPERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+	*kept.entry(owner).or_insert(0) += 1;
+	UnbeatenKeeper(owner)
+}
+
+impl Drop for UnbeatenKeeper {
+	fn drop(&mut self) {
+		let mut kept = UNBEATEN_KEEPERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if let Some(count) = kept.get_mut(&self.0) {
+			*count -= 1;
+			if *count == 0 {
+				kept.remove(&self.0);
+			}
+		}
+	}
+}
+
+/// Whether `owner` is kept by a live keeper of this process that commits no
+/// heartbeat ([`keep_unbeaten`]).
+fn kept_here_unbeaten(owner: Option<uuid::Uuid>) -> bool {
+	owner.is_some_and(|owner| {
+		UNBEATEN_KEEPERS
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.contains_key(&owner)
+	})
+}
+
 pub(super) fn build_owner_expired(state: &IndexBuildState, now: DateTime<Utc>) -> bool {
 	state.owner_heartbeat_at.unwrap_or(state.updated_at)
 		+ chrono::Duration::seconds(BUILD_OWNER_LEASE_SECS)
@@ -311,10 +362,14 @@ pub(crate) async fn build_owner_is_live(tx: &Transaction, ikb: &IndexKeyBase) ->
 /// clears the owner and fences that statement in one commit acts on it
 /// ([`clear_lapsed_online_owner`]), and only where
 /// [`lapsed_online_owners_clear`] allows.
+///
+/// An owner kept by a live keeper of this process that commits no heartbeat
+/// ([`keep_unbeaten`]) never lapses here.
 pub(crate) fn online_owner_lapsed(state: &IndexBuildState, now: DateTime<Utc>) -> bool {
 	state.phase == IndexBuildPhase::Online
 		&& state.owner.is_some()
 		&& build_owner_expired(state, now)
+		&& !kept_here_unbeaten(state.owner)
 }
 
 /// Whether a lapsed `Online` owner may be cleared on the store `tx` reads:
@@ -426,8 +481,13 @@ async fn fence_table_definition(tx: &Transaction, ikb: &IndexKeyBase) -> Result<
 /// The resume scan visits only the indexes the catalog defines, so a
 /// compaction pass that holds a request for such an index is the only reader
 /// that reaches this state ([`retire_uncommitted_build`]).
+///
+/// An owner kept by a live keeper of this process that commits no heartbeat
+/// ([`keep_unbeaten`]) never lapses here.
 pub(crate) fn uncommitted_build_lapsed(state: &IndexBuildState, now: DateTime<Utc>) -> bool {
-	build_owner_holds(Some(state.clone())) && build_owner_expired(state, now)
+	build_owner_holds(Some(state.clone()))
+		&& build_owner_expired(state, now)
+		&& !kept_here_unbeaten(state.owner)
 }
 
 /// Retire, in `tx`, the build of the index `ikb` names when its definition

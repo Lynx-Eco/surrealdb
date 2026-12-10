@@ -13032,6 +13032,10 @@ async fn assert_a_lapsed_build_whose_basis_the_catalog_describes_stays_online(
 	let (ns, db, table, ix) = get_table_index(&ds, "t", "hx").await?;
 	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
 
+	// The keeper heartbeats, as on a store other processes write: on one this
+	// process writes alone a live keeper's owner never lapses here, and the
+	// lapse below stands for a keeper that stopped.
+	let _cadence = super::builder::statement_heartbeat::set(ds.id(), Duration::from_secs(15));
 	let txn = build_index_inside_an_open_statement_transaction(
 		&ds,
 		&session,
@@ -21861,6 +21865,92 @@ async fn a_dropped_statement_transaction_releases_its_build() -> Result<()> {
 	Ok(())
 }
 
+/// On a store this process writes alone, a published build's keeper waits for
+/// its statement without waking: no poll and no heartbeat while the statement
+/// stays open. Its owner, kept by a live keeper, is not judged lapsed here
+/// whatever its heartbeat's age, and the statement's commit still releases it.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keeper_on_a_sole_writer_store_waits_without_waking() -> Result<()> {
+	// The embedder asked for quiet keepers (`with_quiet_index_keepers`).
+	super::set_quiet_keepers(true);
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(&ds, &session, "DEFINE INDEX cx ON t COUNT; CREATE t:1; CREATE t:2;").await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "cx").await?;
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	let index_id = ix.index_id;
+	let txn =
+		build_index_inside_an_open_statement_transaction(&ds, &session, ns, db, &table, ix, true)
+			.await?;
+	let building = local_builder_for_key(&ds, ns, db, &table, index_id)
+		.await?
+		.expect("the build registers a local builder");
+	assert!(building.keeps_without_heartbeat(), "this process alone writes a memory store");
+	let published = durable_build_state(&ds, &ikb).await?;
+	assert!(published.owner.is_some(), "the build owns its index while its statement is open");
+
+	let wakes = super::builder::keeper_wakes::count(ds.id());
+	// Five of the waits a keeper polling at the closing cadence would make.
+	sleep(Duration::from_millis(500)).await;
+	assert_eq!(
+		super::builder::keeper_wakes::count(ds.id()),
+		wakes,
+		"the keeper does not wake while its statement stays open"
+	);
+	assert_eq!(
+		durable_build_state(&ds, &ikb).await?.owner_heartbeat_at,
+		published.owner_heartbeat_at,
+		"and commits no heartbeat"
+	);
+
+	lapse_the_online_owner(&ds, &ikb).await?;
+	ds.resume_stalled_index_builds(Duration::from_secs(30), CancellationToken::new()).await?;
+	assert_eq!(
+		durable_build_state(&ds, &ikb).await?.owner,
+		published.owner,
+		"a live keeper's owner does not lapse here"
+	);
+
+	txn.commit().await?;
+	assert_eq!(durable_build_state(&ds, &ikb).await?.owner, None, "the commit released");
+	Ok(())
+}
+
+/// A statement transaction dropped without closing wakes its build's keeper
+/// through the guard the transaction holds: the keeper, which does not poll,
+/// is woken once, by the drop, and releases in the statement's place.
+#[cfg(feature = "kv-mem")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_statement_transaction_wakes_its_keeper() -> Result<()> {
+	// The embedder asked for quiet keepers (`with_quiet_index_keepers`).
+	super::set_quiet_keepers(true);
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(&ds, &session, "DEFINE INDEX cx ON t COUNT; CREATE t:1;").await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "cx").await?;
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	let txn =
+		build_index_inside_an_open_statement_transaction(&ds, &session, ns, db, &table, ix, true)
+			.await?;
+	let wakes = super::builder::keeper_wakes::count(ds.id());
+	sleep(Duration::from_millis(300)).await;
+	assert_eq!(super::builder::keeper_wakes::count(ds.id()), wakes, "no wake while it is open");
+
+	drop(txn);
+	timeout(Duration::from_secs(5), async {
+		while durable_build_state(&ds, &ikb).await?.owner.is_some() {
+			sleep(Duration::from_millis(20)).await;
+		}
+		anyhow::Ok(())
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("the drop did not wake the keeper"))??;
+	assert!(
+		super::builder::keeper_wakes::count(ds.id()) <= wakes + 1,
+		"the keeper woke once, for the drop"
+	);
+	Ok(())
+}
+
 /// A release whose commit fails leaves the owner set; once its heartbeat has
 /// lapsed, compaction proceeds and clears it.
 #[cfg(feature = "kv-mem")]
@@ -21897,6 +21987,9 @@ async fn a_failed_release_does_not_strand_the_owner() -> Result<()> {
 #[cfg(feature = "kv-mem")]
 async fn assert_clearing_a_lapsed_owner_fences_its_statement(ds: Arc<Datastore>) -> Result<()> {
 	let session = Session::owner().with_ns("test").with_db("test");
+	// The keeper heartbeats, as on a store other processes write: on one this
+	// process writes alone a live keeper's owner never lapses here.
+	let _cadence = super::builder::statement_heartbeat::set(ds.id(), Duration::from_secs(15));
 	for statement_first in [false, true] {
 		let ikb = hnsw_index_with_pendings(&ds, &session).await?;
 		let (ns, db, table, ix) = get_table_index(&ds, "t", "hx").await?;
@@ -22065,7 +22158,7 @@ async fn an_aborted_keeper_writes_nothing() -> Result<()> {
 		.await?
 		.expect("the build registers a local builder");
 	building.abort();
-	// The keeper polls at the build's closing cadence; give it many polls.
+	// The abort wakes the keeper; give it time to act on it.
 	sleep(Duration::from_millis(500)).await;
 
 	assert_eq!(durable_build_state(&ds, &ikb).await?.owner, owner, "the keeper released nothing");
@@ -22376,6 +22469,9 @@ async fn barrier_proof(ds: &Datastore, ikb: &IndexKeyBase) -> Result<Option<Buil
 #[tokio::test(flavor = "multi_thread")]
 async fn retiring_an_uncommitted_build_fences_its_statement() -> Result<()> {
 	let (ds, session) = new_index_test_ds().await?;
+	// The keeper heartbeats, as on a store other processes write: on one this
+	// process writes alone a live keeper's owner never lapses here.
+	let _cadence = super::builder::statement_heartbeat::set(ds.id(), Duration::from_secs(15));
 	execute_all(&ds, &session, "DEFINE INDEX cx ON t COUNT; CREATE t:1; CREATE t:2;").await?;
 	let (ns, db, table, cx) = get_table_index(&ds, "t", "cx").await?;
 	let ix = Arc::new(IndexDefinition {
