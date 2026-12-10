@@ -21872,6 +21872,8 @@ async fn a_dropped_statement_transaction_releases_its_build() -> Result<()> {
 #[cfg(feature = "kv-mem")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_keeper_on_a_sole_writer_store_waits_without_waking() -> Result<()> {
+	// The embedder asked for quiet keepers (`with_quiet_index_keepers`).
+	super::set_quiet_keepers(true);
 	let (ds, session) = new_index_test_ds().await?;
 	execute_all(&ds, &session, "DEFINE INDEX cx ON t COUNT; CREATE t:1; CREATE t:2;").await?;
 	let (ns, db, table, ix) = get_table_index(&ds, "t", "cx").await?;
@@ -21920,6 +21922,8 @@ async fn a_keeper_on_a_sole_writer_store_waits_without_waking() -> Result<()> {
 #[cfg(feature = "kv-mem")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_statement_transaction_wakes_its_keeper() -> Result<()> {
+	// The embedder asked for quiet keepers (`with_quiet_index_keepers`).
+	super::set_quiet_keepers(true);
 	let (ds, session) = new_index_test_ds().await?;
 	execute_all(&ds, &session, "DEFINE INDEX cx ON t COUNT; CREATE t:1;").await?;
 	let (ns, db, table, ix) = get_table_index(&ds, "t", "cx").await?;

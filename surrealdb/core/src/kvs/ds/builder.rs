@@ -466,6 +466,19 @@ impl Builder {
 		self
 	}
 
+	// LYNX PATCH (memory plan b5, #20).
+	/// Make index builds' waits for their statements quiet in this process: a
+	/// published build's keeper on a store this process writes alone commits
+	/// no ownership heartbeat and is judged live here while it runs, and the
+	/// waits wake on their notify instead of polling every 100 ms. For an
+	/// embedding application whose process alone writes its store. The setting
+	/// is the process's, taken when the datastore is built; unset, builds wait
+	/// and heartbeat as they always have.
+	pub fn with_quiet_index_keepers(self, quiet: bool) -> Self {
+		crate::kvs::index::set_quiet_keepers(quiet);
+		self
+	}
+
 	/// Installs the source `SHOW CHANGES` reads from, in place of the change-feed keyspace.
 	pub fn with_changefeed_source(mut self, source: Arc<dyn ChangeFeedSource>) -> Self {
 		self.changefeed_source = Some(source);

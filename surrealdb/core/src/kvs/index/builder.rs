@@ -211,6 +211,26 @@ pub(super) mod statement_heartbeat {
 	}
 }
 
+// LYNX PATCH (memory plan b5, #20).
+/// Whether builds' waits for their statements are quiet in this process: a
+/// published build's keeper on a store this process writes alone commits no
+/// heartbeat and waits on its notify alone, and every wait wakes on its notify
+/// and on its next heartbeat instead of polling. Off unless the embedding
+/// application asks for it (the datastore builder's `with_quiet_index_keepers`
+/// sets it for the process); off, a wait polls its statement and heartbeats as
+/// it always has.
+static QUIET_KEEPERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make builds' waits for their statements quiet in this process from now on
+/// ([`QUIET_KEEPERS`]).
+pub(crate) fn set_quiet_keepers(quiet: bool) {
+	QUIET_KEEPERS.store(quiet, Ordering::Release);
+}
+
+fn quiet_keepers() -> bool {
+	QUIET_KEEPERS.load(Ordering::Acquire)
+}
+
 /// How many times the waits of builds on each node for their statements
 /// ([`Building::await_statement_closed`]) woke without ending, for the tests
 /// that count them.
@@ -4191,6 +4211,9 @@ impl Building {
 				BUILD_WAITING_HEARTBEAT
 			}
 		};
+		if !quiet_keepers() {
+			return self.await_statement_closed_polling(generation, phase, heartbeat_every).await;
+		}
 		// LYNX PATCH (memory plan b5, #20): no heartbeat for a published build
 		// on a store this process writes alone. Its lease is judged by nothing
 		// outside this process, and judged live here while this keeper runs.
@@ -4235,11 +4258,59 @@ impl Building {
 		}
 	}
 
+	/// [`Building::await_statement_closed`] where the waits are not quiet
+	/// ([`QUIET_KEEPERS`]): one registration for the wake-up, a heartbeat when
+	/// one is due, and a poll every [`BUILD_CLOSING_SLEEP`], as a transaction
+	/// dropped without closing wakes nothing here.
+	async fn await_statement_closed_polling(
+		&self,
+		generation: BuildGeneration,
+		phase: IndexBuildPhase,
+		heartbeat_every: Duration,
+	) -> Result<StatementWait> {
+		let mut heartbeat_at = Instant::now();
+		// Register for the wake-up before checking the gate or `aborted`, as
+		// `notify_waiters` only wakes waiters that are already registered.
+		// Every notification follows a change that never reverts, `aborted` or
+		// the statement half of the gate, and the check below ends the loop
+		// on it, so one registration serves the whole wait.
+		let notified = self.statement_closed.notified();
+		tokio::pin!(notified);
+		notified.as_mut().enable();
+		loop {
+			if self.is_aborted().await {
+				return Ok(StatementWait::Aborted);
+			}
+			// Read before the gate: a transaction runs its hooks before it is
+			// dropped, so one seen gone here has already set the gate if it
+			// closed.
+			let dropped =
+				self.statement_tx.get().is_some_and(|statement| statement.strong_count() == 0);
+			if self.release_gate.load(Ordering::Acquire) & RELEASE_GATE_STATEMENT != 0 {
+				return Ok(StatementWait::Closed);
+			}
+			if dropped {
+				return Ok(StatementWait::Dropped);
+			}
+			if heartbeat_at.elapsed() >= heartbeat_every {
+				self.heartbeat_ownership(generation, phase).await?;
+				heartbeat_at = Instant::now();
+			}
+			tokio::select! {
+				() = &mut notified => {}
+				() = sleep(BUILD_CLOSING_SLEEP) => {}
+			}
+		}
+	}
+
 	/// Whether a published build's keeper commits no heartbeat: where the
-	/// statement's transaction runs on a store this process writes alone
-	/// ([`Transaction::sole_writer`]). A test that sets a heartbeat cadence
+	/// waits are quiet ([`QUIET_KEEPERS`]) and the statement's transaction runs
+	/// on a store this process writes alone ([`Transaction::sole_writer`]). A test that sets a heartbeat cadence
 	/// (`statement_heartbeat::set`) has it heartbeat all the same.
 	pub(super) fn keeps_without_heartbeat(&self) -> bool {
+		if !quiet_keepers() {
+			return false;
+		}
 		#[cfg(test)]
 		if statement_heartbeat::every_for(self.ctx.node_id()).is_some() {
 			return false;
