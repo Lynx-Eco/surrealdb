@@ -211,6 +211,28 @@ pub(super) mod statement_heartbeat {
 	}
 }
 
+/// How many times the waits of builds on each node for their statements
+/// ([`Building::await_statement_closed`]) woke without ending, for the tests
+/// that count them.
+#[cfg(test)]
+pub(super) mod keeper_wakes {
+	use std::collections::HashMap;
+	use std::sync::{LazyLock, Mutex};
+
+	use uuid::Uuid;
+
+	static WAKES: LazyLock<Mutex<HashMap<Uuid, usize>>> = LazyLock::new(Default::default);
+
+	pub(super) fn note(node: Uuid) {
+		*WAKES.lock().unwrap_or_else(|e| e.into_inner()).entry(node).or_default() += 1;
+	}
+
+	/// How many wakes `node` has counted.
+	pub(crate) fn count(node: Uuid) -> usize {
+		WAKES.lock().unwrap_or_else(|e| e.into_inner()).get(&node).copied().unwrap_or_default()
+	}
+}
+
 /// How many times builds on each node read the committed catalog to decide a
 /// build whose statement did not commit
 /// ([`Building::committed_catalog_holds_this_build`]), for the tests that
@@ -3801,6 +3823,9 @@ impl Building {
 		let _ = self.statement_tx.set(Arc::downgrade(txn));
 		txn.on_commit(Box::new(ReleaseBuildOwnership(Arc::clone(self)))).await;
 		txn.on_rollback(Box::new(ReleaseBuildOwnership(Arc::clone(self)))).await;
+		// LYNX PATCH (memory plan b5, #20): a transaction dropped without closing
+		// runs neither action above; its drop wakes the keeper instead.
+		txn.hold_until_dropped(Box::new(StatementDropped(Arc::downgrade(self))));
 	}
 
 	/// Whether `tx` holds this build's table under its table id, and a
@@ -4017,7 +4042,10 @@ impl Building {
 	/// A build awaited inside its statement's transaction publishes `Online`
 	/// before that transaction closes, and its ownership fences compaction
 	/// until it does. This keeper heartbeats the owner meanwhile, so a lapse
-	/// means the keeper stopped, not that the statement is slow:
+	/// means the keeper stopped, not that the statement is slow; on a store
+	/// this process writes alone it commits no heartbeat, and this process
+	/// judges the owner live while the keeper runs
+	/// ([`super::state::keep_unbeaten`]):
 	///
 	/// - The statement commits or rolls back: its close releases the ownership, and the keeper
 	///   stops.
@@ -4142,7 +4170,14 @@ impl Building {
 	/// index aborts it; or the transaction was dropped without closing, which
 	/// stages nothing and runs neither close action.
 	/// Ownership is heartbeated while the transaction stays open, so the lease
-	/// outlasts a long one.
+	/// outlasts a long one, except a published build's on a store this process
+	/// writes alone, whose keeper commits no heartbeat and is judged live here
+	/// while it runs ([`super::state::keep_unbeaten`]).
+	///
+	/// The wait wakes on its notify alone, and on the next heartbeat where one
+	/// is due: a close, a rollback and an abort notify it, and so does the
+	/// transaction's drop, through the guard [`Building::defer_ownership_release`]
+	/// leaves the transaction holding ([`StatementDropped`]).
 	async fn await_statement_closed(
 		&self,
 		generation: BuildGeneration,
@@ -4156,16 +4191,18 @@ impl Building {
 				BUILD_WAITING_HEARTBEAT
 			}
 		};
+		// LYNX PATCH (memory plan b5, #20): no heartbeat for a published build
+		// on a store this process writes alone. Its lease is judged by nothing
+		// outside this process, and judged live here while this keeper runs.
+		let unbeaten = (phase == IndexBuildPhase::Online && self.keeps_without_heartbeat())
+			.then(|| super::state::keep_unbeaten(self.owner));
 		let mut heartbeat_at = Instant::now();
-		// Register for the wake-up before checking the gate or `aborted`, as
-		// `notify_waiters` only wakes waiters that are already registered.
-		// Every notification follows a change that never reverts, `aborted` or
-		// the statement half of the gate, and the check below ends the loop
-		// on it, so one registration serves the whole wait.
-		let notified = self.statement_closed.notified();
-		tokio::pin!(notified);
-		notified.as_mut().enable();
 		loop {
+			// Registered before the checks below, as `notify_waiters` only wakes
+			// waiters that are already registered. A wake that ends nothing (the
+			// heartbeat's timer) registers again.
+			let mut notified = std::pin::pin!(self.statement_closed.notified());
+			notified.as_mut().enable();
 			if self.is_aborted().await {
 				return Ok(StatementWait::Aborted);
 			}
@@ -4180,17 +4217,37 @@ impl Building {
 			if dropped {
 				return Ok(StatementWait::Dropped);
 			}
-			if heartbeat_at.elapsed() >= heartbeat_every {
-				self.heartbeat_ownership(generation, phase).await?;
-				heartbeat_at = Instant::now();
+			if unbeaten.is_some() {
+				notified.as_mut().await;
+			} else {
+				if heartbeat_at.elapsed() >= heartbeat_every {
+					self.heartbeat_ownership(generation, phase).await?;
+					heartbeat_at = Instant::now();
+				}
+				let due = heartbeat_every.saturating_sub(heartbeat_at.elapsed());
+				tokio::select! {
+					() = notified.as_mut() => {}
+					() = sleep(due) => {}
+				}
 			}
-			// A transaction dropped without closing wakes nothing, so it is
-			// polled.
-			tokio::select! {
-				() = &mut notified => {}
-				() = sleep(BUILD_CLOSING_SLEEP) => {}
-			}
+			#[cfg(test)]
+			keeper_wakes::note(self.ctx.node_id());
 		}
+	}
+
+	/// Whether a published build's keeper commits no heartbeat: where the
+	/// statement's transaction runs on a store this process writes alone
+	/// ([`Transaction::sole_writer`]). A test that sets a heartbeat cadence
+	/// (`statement_heartbeat::set`) has it heartbeat all the same.
+	pub(super) fn keeps_without_heartbeat(&self) -> bool {
+		#[cfg(test)]
+		if statement_heartbeat::every_for(self.ctx.node_id()).is_some() {
+			return false;
+		}
+		self.statement_tx
+			.get()
+			.and_then(std::sync::Weak::upgrade)
+			.is_some_and(|statement| statement.sole_writer())
 	}
 
 	/// How often a build heartbeats ownership it holds while it waits: a
@@ -5989,6 +6046,22 @@ impl Building {
 				return;
 			}
 			notified.await;
+		}
+	}
+}
+
+// LYNX PATCH (memory plan b5, #20).
+/// Held by the transaction of the statement that started a build until that
+/// transaction is dropped ([`Transaction::hold_until_dropped`]), and then wakes
+/// the build's wait for the statement ([`Building::await_statement_closed`]),
+/// which finds the transaction gone. Holds the build weakly: a build that has
+/// ended is woken by nobody.
+struct StatementDropped(Weak<Building>);
+
+impl Drop for StatementDropped {
+	fn drop(&mut self) {
+		if let Some(building) = self.0.upgrade() {
+			building.statement_closed.notify_waiters();
 		}
 	}
 }
