@@ -44,28 +44,49 @@
 //! of live-query events alone, the end of an abandoned commit's settle) moves
 //! the change-feed count of its datastore and wakes the waiters there
 //! ([`crate::triggers::CommitTriggers::changefeed_committed_after`]), as a
-//! counted commit does.
+//! counted commit does, when the floor was read while it was in the set. A
+//! reader is held back by the floor it last read, and the reservation that set
+//! that floor was in the set at that read; it wakes the reader as it leaves,
+//! counted or not, and the reader's next read sees every reservation then in
+//! flight. A reservation no read saw holds back nobody, so its leaving wakes no
+//! reader: a commit of live-query events alone, with no reader reading
+//! meanwhile, moves nothing.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::triggers::CommitTriggers;
 
-/// Every reservation in flight, with how many reservations hold that stamp.
-static INFLIGHT: Mutex<BTreeMap<u128, usize>> = Mutex::new(BTreeMap::new());
+/// The reservations in flight and how often the floor has been read.
+struct Inflight {
+	/// Every reservation in flight, with how many reservations hold that stamp.
+	stamps: BTreeMap<u128, usize>,
+	/// How many times [`changefeed_inflight_floor`] has been read, under the
+	/// same lock as `stamps`, so a reservation can tell whether a read saw it.
+	floor_reads: u64,
+}
+
+static INFLIGHT: Mutex<Inflight> = Mutex::new(Inflight {
+	stamps: BTreeMap::new(),
+	floor_reads: 0,
+});
 
 /// The smallest change-feed reservation of a commit still under way in this
 /// process, or `None` when no such commit is under way. A feed entry of a
 /// commit under way is above it. Read it after sampling the clock bound and
 /// before reading the feed (see the module documentation).
 pub fn changefeed_inflight_floor() -> Option<u128> {
-	let inflight = INFLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
-	inflight.first_key_value().map(|(stamp, _)| *stamp)
+	let mut inflight = INFLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+	inflight.floor_reads = inflight.floor_reads.wrapping_add(1);
+	inflight.stamps.first_key_value().map(|(stamp, _)| *stamp)
 }
 
 /// One reservation in the in-flight set, removed when this is dropped.
 pub(crate) struct ChangefeedReservation {
 	stamp: u128,
+	/// [`Inflight::floor_reads`] when the reservation entered the set: it
+	/// differs at the leaving when a read of the floor saw the reservation.
+	floor_reads_at_take: u64,
 	/// The triggers of the datastore whose transaction took the reservation,
 	/// whose change-feed waiters its leaving wakes; `None` when the commit that
 	/// leaves it is counted, which wakes them itself ([`Self::leave_counted`]).
@@ -74,12 +95,14 @@ pub(crate) struct ChangefeedReservation {
 
 impl ChangefeedReservation {
 	/// Insert `stamp` into the in-flight set until the returned guard drops,
-	/// which then wakes the change-feed waiters of `triggers`.
+	/// which then wakes the change-feed waiters of `triggers` if a read of the
+	/// floor saw the reservation.
 	pub(crate) fn take(stamp: u128, triggers: Arc<CommitTriggers>) -> Self {
 		let mut inflight = INFLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
-		*inflight.entry(stamp).or_insert(0) += 1;
+		*inflight.stamps.entry(stamp).or_insert(0) += 1;
 		Self {
 			stamp,
+			floor_reads_at_take: inflight.floor_reads,
 			wake: Some(triggers),
 		}
 	}
@@ -94,17 +117,20 @@ impl ChangefeedReservation {
 
 impl Drop for ChangefeedReservation {
 	fn drop(&mut self) {
-		{
+		let seen = {
 			let mut inflight = INFLIGHT.lock().unwrap_or_else(PoisonError::into_inner);
-			if let Some(count) = inflight.get_mut(&self.stamp) {
+			if let Some(count) = inflight.stamps.get_mut(&self.stamp) {
 				*count -= 1;
 				if *count == 0 {
-					inflight.remove(&self.stamp);
+					inflight.stamps.remove(&self.stamp);
 				}
 			}
-		}
+			inflight.floor_reads != self.floor_reads_at_take
+		};
 		// After the set is unlocked: a woken reader reads the floor anew.
-		if let Some(triggers) = self.wake.take() {
+		if let Some(triggers) = self.wake.take()
+			&& seen
+		{
 			triggers.changefeed_reservation_left();
 		}
 	}
@@ -115,13 +141,14 @@ mod tests {
 	use std::sync::Arc;
 	use std::time::Duration;
 
-	use super::ChangefeedReservation;
+	use super::{ChangefeedReservation, changefeed_inflight_floor};
 	use crate::triggers::CommitTriggers;
 
-	/// A reservation that leaves the set uncounted (here dropped, as by a
-	/// cancel, a failed commit, a dropped transaction or the end of a settle)
-	/// wakes the change-feed waiters of its datastore; one left by a counted
-	/// commit moves nothing itself, as that commit's count wakes them.
+	/// A reservation that a read of the floor saw, leaving the set uncounted
+	/// (here dropped, as by a cancel, a failed commit, a dropped transaction or
+	/// the end of a settle), wakes the change-feed waiters of its datastore; one
+	/// left by a counted commit moves nothing itself, as that commit's count
+	/// wakes them.
 	#[tokio::test]
 	async fn a_reservation_leaving_uncounted_wakes_the_change_feed_waiters() {
 		let triggers = Arc::new(CommitTriggers::new());
@@ -133,6 +160,8 @@ mod tests {
 		};
 		tokio::task::yield_now().await;
 		assert_eq!(triggers.changefeed_commits(), seen, "taking a reservation moves nothing");
+		// A reader reads the floor while the reservation is in the set.
+		assert!(changefeed_inflight_floor().is_some());
 
 		drop(reservation);
 		let woken = tokio::time::timeout(Duration::from_secs(5), waiter)
@@ -141,7 +170,20 @@ mod tests {
 			.expect("the waiter ends");
 		assert_eq!(woken, seen + 1);
 
-		ChangefeedReservation::take(u128::MAX - 13, Arc::clone(&triggers)).leave_counted();
+		let counted = ChangefeedReservation::take(u128::MAX - 13, Arc::clone(&triggers));
+		assert!(changefeed_inflight_floor().is_some());
+		counted.leave_counted();
 		assert_eq!(triggers.changefeed_commits(), seen + 1, "the counted commit wakes them");
+	}
+
+	/// A reservation that no read of the floor saw held back no reader, so its
+	/// leaving moves nothing: a commit of live-query events alone, with no
+	/// reader of the feed reading meanwhile, wakes no reader of the feed.
+	#[tokio::test]
+	async fn a_reservation_no_read_saw_leaves_without_waking() {
+		let triggers = Arc::new(CommitTriggers::new());
+		let seen = triggers.changefeed_commits();
+		drop(ChangefeedReservation::take(u128::MAX - 17, Arc::clone(&triggers)));
+		assert_eq!(triggers.changefeed_commits(), seen, "nobody read the floor it held");
 	}
 }

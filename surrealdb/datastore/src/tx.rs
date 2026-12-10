@@ -3589,7 +3589,8 @@ impl Transaction {
 		// LYNX PATCH (t_2bc6669a5c74): a commit that wrote the feed is
 		// counted here, once its reservation has left and before any await below,
 		// so no caller that stops waiting from here on leaves it uncounted. Any
-		// other reservation wakes the feed's waiters as it leaves.
+		// other reservation that a read of the floor saw wakes the feed's
+		// waiters as it leaves.
 		let counted = committed.is_ok() && self.trigger_changefeed_commit.load(Ordering::Relaxed);
 		let reservation = self.changefeed_reservation.lock().take();
 		match reservation {
