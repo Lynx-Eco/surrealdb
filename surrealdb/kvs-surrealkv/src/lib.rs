@@ -712,13 +712,16 @@ impl StorageMemoryOps for SurrealKvMemory {
 			let Some(db) = self.db.upgrade() else {
 				return Ok(StorageRelease::default());
 			};
+			// The future keeps its own reference until the flush returns, so that the tree is
+			// never dropped on the pool's thread, which has no runtime to close it on.
+			let flushing = Arc::clone(&db);
 			let flush = move || -> Result<()> {
 				let options = CompactRangeOptions {
 					flush_memtable: true,
 					target_level: Some(0),
 					rewrite_bottommost: false,
 				};
-				db.compact_range(None, None, &options).map_err(kvs_error)
+				flushing.compact_range(None, None, &options).map_err(kvs_error)
 			};
 			#[cfg(not(target_family = "wasm"))]
 			{
@@ -729,6 +732,7 @@ impl StorageMemoryOps for SurrealKvMemory {
 			{
 				flush()?;
 			}
+			drop(db);
 			Ok(StorageRelease {
 				block_cache_cleared: false,
 				memtable_flushed: true,
