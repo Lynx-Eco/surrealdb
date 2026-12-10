@@ -34,6 +34,8 @@
 mod admission;
 mod after_commit;
 mod builder;
+// LYNX PATCH (memory plan b5, #20): the datastore builder sets it.
+pub(crate) use builder::set_quiet_keepers;
 mod count;
 mod doc_ids;
 mod kind;
