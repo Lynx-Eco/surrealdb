@@ -36,7 +36,8 @@ use surrealdb_kvs::TransactionType::*;
 use surrealdb_kvs::value::EncodeContext;
 use surrealdb_kvs::{
 	DestroyRange, DestroyRangeHandle, FeatureLevel, Isolation, Maintenance, MaintenanceHandle,
-	Release, SnapshotInfo, TransactionType,
+	Release, SnapshotInfo, StorageMemory, StorageMemoryHandle, StorageMemoryOps, StorageRelease,
+	TransactionType,
 };
 use surrealdb_observe::TaskLeaseState;
 use surrealdb_types::{AuthError, Error as TypesError, SurrealValue, object};
@@ -2554,6 +2555,38 @@ impl Datastore {
 	/// ([`Self::resize_catalog_cache`]); `None` where they are bounded by count.
 	pub fn catalog_cache_bytes(&self) -> Option<u64> {
 		self.triggers.epoch_catalog_bytes()
+	}
+
+	/// What the storage engine holds in memory (its block cache and memtables),
+	/// as far as the backend reports it through its [`StorageMemoryHandle`]
+	/// capability; every figure is `None` for a backend that publishes none.
+	/// Cheap: it reads counters and does no I/O.
+	pub fn storage_memory(&self) -> StorageMemory {
+		self.storage_memory_ops().map(|ops| ops.storage_memory()).unwrap_or_default()
+	}
+
+	/// Gives back what the storage engine holds in memory only to save reads:
+	/// its block cache, where the backend lets it be emptied, and, when
+	/// `flush_memtable` is set, its memtables, written out to tables first
+	/// (file I/O). Nothing is lost: what was cached is read from disk when next
+	/// needed. A backend that publishes no [`StorageMemoryHandle`] releases
+	/// nothing and answers [`StorageRelease::default`]. For an embedding
+	/// application that is asked to give memory back, beside
+	/// [`Self::clear_caches`].
+	pub async fn release_storage_memory(&self, flush_memtable: bool) -> Result<StorageRelease> {
+		match self.storage_memory_ops() {
+			Some(ops) => ops.release_storage_memory(flush_memtable).await.map_err(Into::into),
+			None => Ok(StorageRelease::default()),
+		}
+	}
+
+	/// The backend's storage memory capability, or `None` when it publishes
+	/// none. Resolved by capability rather than by backend name, like
+	/// [`Self::destroy_range_ops`].
+	fn storage_memory_ops(&self) -> Option<Arc<dyn StorageMemoryOps>> {
+		let ext = self.transaction_factory.extension(TypeId::of::<StorageMemoryHandle>())?;
+		let handle = ext.downcast::<StorageMemoryHandle>().ok()?;
+		Some(Arc::clone(&handle.0))
 	}
 
 	/// How many keys the node keeps compiled units for, for client queries and
@@ -16551,6 +16584,40 @@ pub(crate) mod test {
 			"hnsw_idx",
 		)
 		.await
+	}
+
+	/// An embedding application reads the storage engine's memory and gives it
+	/// back through the datastore: a SurrealKV datastore reports its configured
+	/// capacities and writes its memtable out on request.
+	#[cfg(feature = "kv-surrealkv")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_surrealkv_datastore_reports_and_releases_its_storage_memory() -> Result<()> {
+		let dir = temp_dir::TempDir::new()?;
+		let ds = Datastore::builder()
+			.without_maintenance_tasks()
+			.build_with_path(&format!("surrealkv://{}", dir.path().to_string_lossy()))
+			.await?;
+		let memory = ds.storage_memory();
+		assert!(memory.block_cache_capacity.is_some(), "{memory:?}");
+		assert!(memory.memtable_capacity.is_some(), "{memory:?}");
+		let txn = ds.transaction(Write).await?;
+		txn.ensure_ns_db(None, "test", "test").await?;
+		txn.commit().await?;
+		let released = ds.release_storage_memory(true).await?;
+		assert!(released.memtable_flushed, "{released:?}");
+		ds.shutdown().await?;
+		Ok(())
+	}
+
+	/// A backend that publishes no storage memory capability reports nothing
+	/// and releases nothing.
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn a_backend_without_the_capability_reports_and_releases_nothing() -> Result<()> {
+		let ds = Datastore::new("memory").await?;
+		assert_eq!(ds.storage_memory(), StorageMemory::default());
+		assert_eq!(ds.release_storage_memory(true).await?, StorageRelease::default());
+		Ok(())
 	}
 
 	#[cfg(all(feature = "kv-surrealkv", diskann))]

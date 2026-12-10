@@ -34,6 +34,7 @@ pub mod savepoint;
 pub mod snapshot;
 pub mod split;
 pub mod stale;
+pub mod storage_memory;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 pub mod threadpool;
@@ -59,6 +60,7 @@ pub use stale::{
 	MAX_POSITION_BYTES, ReadOutcome, ReadSnapshotRequest, SnapshotInfo, SnapshotPosition,
 	StaleReads, StaleReadsHandle,
 };
+pub use storage_memory::{StorageMemory, StorageMemoryHandle, StorageMemoryOps, StorageRelease};
 pub use types::{Key, KeyRange};
 pub use value::{EncodeContext, Encoded};
 
