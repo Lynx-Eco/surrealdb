@@ -148,11 +148,14 @@ impl MessageBroker for LocalMessageBroker {
 /// hold, each notification weighed by its values ([`notification_bytes`]) from
 /// when it is queued until the broker has taken it. Queueing still never waits
 /// and never drops, so a commit's notifications keep the order of the calls;
-/// the commit that queued them then waits in [`OrderedBroker::wait_for_room`]
-/// until the queues hold no more than the bound before its statement answers.
-/// The queues thus exceed the bound by at most the notifications of the
-/// commits waiting, and a single notification larger than the bound passes
-/// alone once it is delivered.
+/// a commit that queued notifications itself then waits in
+/// [`OrderedBroker::wait_for_room`] until the queues hold no more than the bound
+/// before its statement answers. The bound is soft: what is queued without a
+/// wait also counts against it (a notification a context sends after its
+/// commit, a live re-check's, a `KILL`'s), commits go on past it while the
+/// queues are stalled ([`LIVE_QUERY_QUEUE_STALL`]), and the queues hold the
+/// notifications of the commits waiting on top of it. A single notification
+/// larger than the bound passes alone once it is delivered.
 #[derive(Debug)]
 pub(crate) struct OrderedBroker {
 	broker: Arc<dyn MessageBroker>,
@@ -228,7 +231,7 @@ impl QueueBound {
 				() = self.shutdown.cancelled() => return,
 				() = common::time::sleep(LIVE_QUERY_QUEUE_STALL) => {
 					if self.released.load(Ordering::Acquire) == progress {
-						self.stall();
+						self.stall(progress);
 						return;
 					}
 				}
@@ -236,9 +239,15 @@ impl QueueBound {
 		}
 	}
 
-	/// No delivery came for a waiting commit within the stall time.
-	fn stall(&self) {
+	/// No delivery came for a waiting commit within the stall time, which last
+	/// saw `progress` notifications leave. A delivery between that look and the
+	/// flag being set clears it again here, as it would had it come after.
+	fn stall(&self, progress: u64) {
 		if self.stalled.swap(true, Ordering::AcqRel) {
+			return;
+		}
+		if self.released.load(Ordering::Acquire) != progress {
+			self.stalled.store(false, Ordering::Release);
 			return;
 		}
 		static WARNED: AtomicBool = AtomicBool::new(false);
