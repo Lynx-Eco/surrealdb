@@ -137,6 +137,98 @@ impl SlotTable {
 	}
 }
 
+/// The `$` names the stored clauses of a table read from the frame around them, gathered clause
+/// by clause for [`ContextDeps`](crate::exec::vm::units::ContextDeps): every name a clause reads
+/// but the row names its region binds and the names bound inside it.
+///
+/// A field's `VALUE`, `ASSERT` and `DEFAULT` clauses stand in a region binding [`FIELD_VALUE`];
+/// its `COMPUTED` clause and every permission stand in one binding [`ROW_ONLY`]. Each region is
+/// isolated and binds those names to its own arguments, so no value a compilation's context holds
+/// for one of them reaches the code it lowers, as the binder places them
+/// (`region_row_names` in `build/logical.rs`). A row name read where no region binds it, as in a
+/// closure or a view's clauses, is kept. Each clause is walked on its own, so a name one clause
+/// binds is never taken as bound in another.
+#[derive(Default)]
+pub(crate) struct StoredNames(std::collections::BTreeSet<String>);
+
+impl StoredNames {
+	/// A field's `VALUE`, `ASSERT` or `DEFAULT` clause.
+	pub(crate) fn field_value(&mut self, clause: &crate::expr::Expr) {
+		self.walk(|walker| {
+			walker.within_rows(FIELD_VALUE, true, |walker| walker.visit_expr(clause))
+		});
+	}
+
+	/// A field's `COMPUTED` clause.
+	pub(crate) fn computed(&mut self, clause: &crate::expr::Expr) {
+		self.walk(|walker| walker.within_rows(ROW_ONLY, true, |walker| walker.visit_expr(clause)));
+	}
+
+	/// A table's or a field's permission.
+	pub(crate) fn permission(&mut self, permission: &Permission) {
+		self.walk(|walker| walker.visit_permission(permission));
+	}
+
+	/// The clauses of a view, read where no region binds a row name.
+	pub(crate) fn view(&mut self, view: &crate::catalog::ViewDefinition) {
+		self.walk(|walker| view.visit_clauses(walker));
+	}
+
+	/// An event's `WHEN` and `THEN`, which stand in one region binding [`EVENT_IMAGES`], as
+	/// [`Walker::visit_define_event`] walks them.
+	pub(crate) fn event(&mut self, when: &crate::expr::Expr, then: &[crate::expr::Expr]) {
+		self.walk(|walker| {
+			walker.within_rows(EVENT_IMAGES, true, |walker| {
+				walker.visit_expr(when)?;
+				for clause in then {
+					walker.visit_expr(clause)?;
+				}
+				Ok(())
+			})
+		});
+	}
+
+	/// An index's columns, key expressions and condition, every name kept: no region here binds
+	/// a row name for them.
+	pub(crate) fn index(&mut self, index: &crate::catalog::IndexDefinition) {
+		self.walk(|walker| {
+			for col in &index.cols {
+				col.visit(walker)?;
+			}
+			for expr in index.key_exprs.iter().flatten().flatten() {
+				expr.visit(walker)?;
+			}
+			if let Some(cond) = index.guard_cond() {
+				cond.0.visit(walker)?;
+			}
+			Ok(())
+		});
+	}
+
+	/// A field's `REFERENCE` clause, every name kept: no region here binds a row name for it.
+	pub(crate) fn reference(&mut self, reference: &crate::expr::reference::Reference) {
+		self.walk(|walker| reference.visit(walker));
+	}
+
+	fn walk(&mut self, body: impl FnOnce(&mut Walker) -> Result<(), Infallible>) {
+		let mut walker = Walker::default();
+		let _ = body(&mut walker);
+		self.0.extend(
+			walker
+				.table
+				.occurrences
+				.into_iter()
+				.filter(|o| !matches!(o.class, OccurrenceClass::Row | OccurrenceClass::Bound))
+				.map(|o| o.name.as_str().to_owned()),
+		);
+	}
+
+	/// The names gathered.
+	pub(crate) fn into_names(self) -> std::collections::BTreeSet<String> {
+		self.0
+	}
+}
+
 /// The visitor behind [`SlotTable::of`].
 #[derive(Default)]
 struct Walker {

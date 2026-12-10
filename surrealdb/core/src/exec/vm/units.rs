@@ -477,7 +477,11 @@ impl ContextDeps {
 pub(crate) type TableNamesKey = (NamespaceId, DatabaseId, crate::val::TableName, uuid::Uuid);
 
 /// The `$` names `tb`'s definition (its permissions and view) and its fields', events' and
-/// indexes' clauses refer to, as `txn` reads them; `None` where a definition cannot be read.
+/// indexes' clauses read from the frame around them, as `txn` reads them; `None` where a
+/// definition cannot be read. The row names a clause's region binds (`$value`, `$before`,
+/// `$this`, ...) are not among them ([`crate::exec::ir::cache::slots::StoredNames`]): the region
+/// binds them to its own arguments, so an event that writes another table, where they take a new
+/// value for every record, does not compile that table's stages again for each.
 ///
 /// The names of a table stamped with a catalog version are kept in `units` by that version,
 /// which every change to the table's definition, fields, events or indexes stamps afresh
@@ -498,7 +502,6 @@ async fn table_names(
 	tb: &crate::val::TableName,
 ) -> Option<Arc<std::collections::BTreeSet<String>>> {
 	use crate::catalog::providers::TableProvider;
-	use crate::expr::visit::Visit as _;
 	// A speculation's view keeps nothing: its versions may never be committed. Nor does a
 	// transaction between a table's definitions and their stamp: the version it reads names the
 	// definitions as they were, and the names are read from them as they are.
@@ -515,52 +518,49 @@ async fn table_names(
 	{
 		return Some(held);
 	}
-	let mut names = crate::exec::ir::cache::names::Collector::params(Default::default());
+	let mut names = crate::exec::ir::cache::slots::StoredNames::default();
 	if let Some(def) = txn.get_tb(ns, db, tb, None).await.ok()? {
-		let _ = def.permissions.visit(&mut names);
+		let permissions = &def.permissions;
+		for permission in
+			[&permissions.select, &permissions.create, &permissions.update, &permissions.delete]
+		{
+			names.permission(permission);
+		}
 		if let Some(view) = &def.view {
-			let _ = view.visit_clauses(&mut names);
+			names.view(view);
 		}
 	}
 	// Read fields and events without keeping what is compiled: the reads a compilation records
 	// can name every table of the database (the speculation's walk over every table notes
 	// each), and only the names the clauses hold are wanted here.
 	for field in txn.all_tb_fields_unkept(ns, db, tb).await.ok()?.iter() {
-		for expr in [&field.value, &field.assert, &field.computed].into_iter().flatten() {
-			let _ = expr.visit(&mut names);
+		for expr in [&field.value, &field.assert].into_iter().flatten() {
+			names.field_value(expr);
+		}
+		if let Some(expr) = &field.computed {
+			names.computed(expr);
 		}
 		if let crate::catalog::DefineDefault::Set(expr)
 		| crate::catalog::DefineDefault::Always(expr) = &field.default
 		{
-			let _ = expr.visit(&mut names);
+			names.field_value(expr);
 		}
 		if let Some(reference) = &field.reference {
-			let _ = reference.visit(&mut names);
+			names.reference(reference);
 		}
 		for permission in
 			[&field.select_permission, &field.create_permission, &field.update_permission]
 		{
-			let _ = permission.visit(&mut names);
+			names.permission(permission);
 		}
 	}
 	for event in txn.all_tb_events_unkept(ns, db, tb).await.ok()?.iter() {
-		let _ = event.when.visit(&mut names);
-		for expr in &event.then {
-			let _ = expr.visit(&mut names);
-		}
+		names.event(&event.when, &event.then);
 	}
 	for index in txn.all_tb_indexes(ns, db, tb, None).await.ok()?.iter() {
-		for col in &index.cols {
-			let _ = col.visit(&mut names);
-		}
-		for expr in index.key_exprs.iter().flatten().flatten() {
-			let _ = expr.visit(&mut names);
-		}
-		if let Some(cond) = index.guard_cond() {
-			let _ = cond.0.visit(&mut names);
-		}
+		names.index(index);
 	}
-	let names = Arc::new(names.into_params());
+	let names = Arc::new(names.into_names());
 	if let (Some(units), Some(key)) = (units, key) {
 		units.keep_table_names(key, Arc::clone(&names));
 	}

@@ -703,9 +703,11 @@ impl EveryTableReach {
 /// [`EveryTableReach`] for the database `ns`/`db` as `txn` reads it, with closures from outside the
 /// block or not, kept under the transaction's catalog epoch, which every change of a table, field,
 /// event or view moves ([`crate::kvs::Transaction::keep_derived`]); `None` where a catalog read
-/// fails. The listing is read either way, so a compilation that records its catalog reads depends
-/// on every table, as the walk does; a caller that takes the reference actions from it notes the
-/// read of the `REFERENCE` fields itself.
+/// fails. The listing is read either way, noted as a read of the listing and of each table
+/// ([`crate::kvs::Transaction::all_tb_each`]), so a compilation that records its catalog reads
+/// depends on every table, as the walk does, and is kept while none of them changes; a plain
+/// listing would note an opaque read, and nothing compiled under it would be kept. A caller that
+/// takes the reference actions from it notes the read of the `REFERENCE` fields itself.
 pub(super) async fn every_table_reach(
 	txn: &crate::kvs::Transaction,
 	ns: crate::catalog::NamespaceId,
@@ -717,7 +719,7 @@ pub(super) async fn every_table_reach(
 		true => "lynx.reach.every_table.closures_from_outside",
 		false => "lynx.reach.every_table",
 	};
-	let all = txn.all_tb(ns, db, None).await.ok()?;
+	let all = txn.all_tb_each(ns, db).await.ok()?;
 	if let Some(kept) = txn.derived::<EveryTableReach>(ns, db, slot) {
 		return Some(kept);
 	}
