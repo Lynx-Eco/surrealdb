@@ -3,12 +3,16 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use async_channel::Sender;
 use parking_lot::RwLock;
 use surrealdb_datastore::close::{ActionScope, CommitAction};
 use surrealdb_types::Notification;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// A live-query notification paired with the datastore node that owns the subscription.
 ///
@@ -139,6 +143,16 @@ impl MessageBroker for LocalMessageBroker {
 /// for any other node. A queue's task is started by the first notification
 /// queued for its node, and ends once this handle is dropped and everything
 /// queued before then is delivered.
+///
+/// With a byte bound ([`OrderedBroker::bounded`]) the queues count what they
+/// hold, each notification weighed by its values ([`notification_bytes`]) from
+/// when it is queued until the broker has taken it. Queueing still never waits
+/// and never drops, so a commit's notifications keep the order of the calls;
+/// the commit that queued them then waits in [`OrderedBroker::wait_for_room`]
+/// until the queues hold no more than the bound before its statement answers.
+/// The queues thus exceed the bound by at most the notifications of the
+/// commits waiting, and a single notification larger than the bound passes
+/// alone once it is delivered.
 #[derive(Debug)]
 pub(crate) struct OrderedBroker {
 	broker: Arc<dyn MessageBroker>,
@@ -146,51 +160,331 @@ pub(crate) struct OrderedBroker {
 	/// task dropped with the runtime it ran on leaves its queue closed, and the
 	/// next notification for that node starts another on the runtime queueing
 	/// it.
-	queues: RwLock<HashMap<[u8; 16], Sender<RoutedNotification>>>,
+	queues: RwLock<HashMap<[u8; 16], Sender<Queued>>>,
+	/// The byte bound a publishing commit waits under, or `None` where commits
+	/// never wait.
+	bound: Option<Arc<QueueBound>>,
+}
+
+/// A queued notification with the bytes it holds against the bound.
+type Queued = (RoutedNotification, QueueCharge);
+
+/// How long the queues may go without a delivery before a commit waiting for
+/// room stops waiting.
+///
+/// The queues drain only as fast as the broker's channel is read. A reader that
+/// commits, and holds up its own reading until that commit answers, would wait
+/// on itself; so would a reader whose reading waits on such a writer. A delivery
+/// within this time shows the reader is reading, and the commit keeps waiting.
+/// With none, the waiting commits go on and the queues hold what they hold, as
+/// with no bound, until the next delivery, after which commits wait again.
+pub(crate) const LIVE_QUERY_QUEUE_STALL: Duration = Duration::from_secs(1);
+
+/// The bytes the live-query queues hold against their bound, and the waiters
+/// for room under it.
+#[derive(Debug)]
+struct QueueBound {
+	/// The bytes above which a publishing commit waits.
+	limit: u64,
+	/// The bytes the queues hold: notifications queued and not yet taken by the
+	/// broker.
+	held: AtomicU64,
+	/// How many queued notifications have left the queues, delivered or
+	/// dropped with a queue: the progress a waiting commit watches.
+	released: AtomicU64,
+	/// Set when no delivery came within [`LIVE_QUERY_QUEUE_STALL`] for a waiting
+	/// commit; cleared by the next one. While set, commits do not wait.
+	stalled: AtomicBool,
+	/// Woken each time a notification leaves the queues.
+	room: Notify,
+	/// The datastore's shutdown: a commit waiting for room stops waiting once
+	/// it is cancelled.
+	shutdown: CancellationToken,
+}
+
+impl QueueBound {
+	/// Whether a publishing commit may answer now.
+	fn has_room(&self) -> bool {
+		self.held.load(Ordering::Acquire) <= self.limit
+			|| self.stalled.load(Ordering::Acquire)
+			|| self.shutdown.is_cancelled()
+	}
+
+	/// Wait until the queues hold no more than the bound, the queues have gone
+	/// [`LIVE_QUERY_QUEUE_STALL`] without a delivery, or the datastore shuts
+	/// down. Cancel-safe: dropping the wait leaves everything queued as it was.
+	async fn wait_for_room(&self) {
+		loop {
+			let mut room = std::pin::pin!(self.room.notified());
+			// Registered before the count is read, so a notification leaving
+			// after the read wakes this wait.
+			room.as_mut().enable();
+			if self.has_room() {
+				return;
+			}
+			let progress = self.released.load(Ordering::Acquire);
+			tokio::select! {
+				() = room.as_mut() => {}
+				() = self.shutdown.cancelled() => return,
+				() = common::time::sleep(LIVE_QUERY_QUEUE_STALL) => {
+					if self.released.load(Ordering::Acquire) == progress {
+						self.stall();
+						return;
+					}
+				}
+			}
+		}
+	}
+
+	/// No delivery came for a waiting commit within the stall time.
+	fn stall(&self) {
+		if self.stalled.swap(true, Ordering::AcqRel) {
+			return;
+		}
+		static WARNED: AtomicBool = AtomicBool::new(false);
+		let held = self.held.load(Ordering::Acquire);
+		if WARNED.swap(true, Ordering::Relaxed) {
+			tracing::debug!(
+				target: "surrealdb::core::dbs::broker",
+				held,
+				limit = self.limit,
+				"live-query notifications were not read within the stall time; commits go on past the queue bound until the next delivery"
+			);
+		} else {
+			tracing::warn!(
+				target: "surrealdb::core::dbs::broker",
+				held,
+				limit = self.limit,
+				"live-query notifications were not read within the stall time; commits go on past the queue bound until the next delivery (later occurrences log at debug)"
+			);
+		}
+	}
+}
+
+/// The bytes one queued notification holds against the bound, given back when
+/// it leaves the queues: once the broker has taken it, or with its queue.
+#[derive(Debug)]
+struct QueueCharge {
+	bound: Option<Arc<QueueBound>>,
+	bytes: u64,
+}
+
+impl QueueCharge {
+	fn take(bound: Option<&Arc<QueueBound>>, item: &RoutedNotification) -> Self {
+		let Some(bound) = bound else {
+			return Self {
+				bound: None,
+				bytes: 0,
+			};
+		};
+		let bytes = notification_bytes(item);
+		bound.held.fetch_add(bytes, Ordering::AcqRel);
+		Self {
+			bound: Some(Arc::clone(bound)),
+			bytes,
+		}
+	}
+}
+
+impl Drop for QueueCharge {
+	fn drop(&mut self) {
+		let Some(bound) = self.bound.take() else {
+			return;
+		};
+		bound.held.fetch_sub(self.bytes, Ordering::AcqRel);
+		bound.released.fetch_add(1, Ordering::AcqRel);
+		bound.stalled.store(false, Ordering::Release);
+		bound.room.notify_waiters();
+	}
+}
+
+/// An estimate of the memory a queued notification holds: the routed item
+/// itself and what its record and result values hold. A measure for the queue
+/// bound, not an allocator's account.
+pub(crate) fn notification_bytes(item: &RoutedNotification) -> u64 {
+	let bytes = std::mem::size_of::<RoutedNotification>()
+		+ value_heap_bytes(&item.notification.record)
+		+ value_heap_bytes(&item.notification.result);
+	u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// What `value` holds outside its own inline size: the inline size of every
+/// nested value plus the strings, byte buffers, names and coordinates each
+/// holds. Iterative, so a deeply nested value cannot overflow the stack.
+fn value_heap_bytes(value: &surrealdb_types::Value) -> usize {
+	use surrealdb_types::{RecordIdKey, Value};
+
+	fn key_values<'a>(key: &'a RecordIdKey, stack: &mut Vec<&'a Value>, total: &mut usize) {
+		match key {
+			RecordIdKey::String(s) => *total += s.len(),
+			RecordIdKey::Array(a) => stack.extend(a.iter()),
+			RecordIdKey::Object(o) => {
+				for (key, value) in o.iter() {
+					*total += key.len();
+					stack.push(value);
+				}
+			}
+			RecordIdKey::Range(range) => {
+				*total += std::mem::size_of::<surrealdb_types::RecordIdKeyRange>();
+				for bound in [&range.start, &range.end] {
+					if let std::ops::Bound::Included(key) | std::ops::Bound::Excluded(key) = bound {
+						*total += std::mem::size_of::<RecordIdKey>();
+						key_values(key, stack, total);
+					}
+				}
+			}
+			RecordIdKey::Number(_) | RecordIdKey::Uuid(_) => {}
+		}
+	}
+
+	let node = std::mem::size_of::<Value>();
+	let mut total = 0;
+	let mut stack = vec![value];
+	let mut root = true;
+	while let Some(value) = stack.pop() {
+		// The root is inline in the notification, counted with it.
+		if !std::mem::take(&mut root) {
+			total += node;
+		}
+		match value {
+			Value::String(s) => total += s.len(),
+			Value::Bytes(b) => total += b.len(),
+			Value::Array(a) => stack.extend(a.iter()),
+			Value::Set(s) => stack.extend(s.iter()),
+			Value::Object(o) => {
+				for (key, value) in o.iter() {
+					total += key.len();
+					stack.push(value);
+				}
+			}
+			Value::RecordId(id) => {
+				total += id.table.as_str().len();
+				key_values(&id.key, &mut stack, &mut total);
+			}
+			Value::Range(r) => {
+				total += std::mem::size_of::<surrealdb_types::Range>();
+				for bound in [&r.start, &r.end] {
+					if let std::ops::Bound::Included(v) | std::ops::Bound::Excluded(v) = bound {
+						stack.push(v);
+					}
+				}
+			}
+			Value::Geometry(geometry) => total += geometry.heap_bytes(),
+			Value::Table(table) => total += table.as_str().len(),
+			Value::File(file) => total += file.bucket.len() + file.key.len(),
+			Value::Regex(regex) => total += regex.regex().as_str().len(),
+			Value::Number(surrealdb_types::Number::BigDecimal(_)) => {
+				total += std::mem::size_of::<surrealdb_types::BigDecimal>();
+			}
+			Value::None
+			| Value::Null
+			| Value::Bool(_)
+			| Value::Number(_)
+			| Value::Duration(_)
+			| Value::Datetime(_)
+			| Value::Uuid(_)
+			| Value::Date(_)
+			| Value::Time(_)
+			| Value::Timestamp(_)
+			| Value::Interval(_) => {}
+		}
+	}
+	total
 }
 
 impl OrderedBroker {
+	/// A broker whose commits never wait on its queues.
+	#[cfg(test)]
 	pub(crate) fn new(broker: Arc<dyn MessageBroker>) -> Arc<Self> {
+		Self::bounded(broker, None, CancellationToken::new())
+	}
+
+	/// A broker whose publishing commits wait, once its queues hold more than
+	/// `limit` bytes, until they hold no more ([`Self::wait_for_room`]), or
+	/// until `shutdown` is cancelled. `None` sets no bound: commits never wait.
+	pub(crate) fn bounded(
+		broker: Arc<dyn MessageBroker>,
+		limit: Option<u64>,
+		shutdown: CancellationToken,
+	) -> Arc<Self> {
 		Arc::new(Self {
 			broker,
 			queues: RwLock::new(HashMap::new()),
+			bound: limit.map(|limit| {
+				Arc::new(QueueBound {
+					limit,
+					held: AtomicU64::new(0),
+					released: AtomicU64::new(0),
+					stalled: AtomicBool::new(false),
+					room: Notify::new(),
+					shutdown,
+				})
+			}),
 		})
 	}
 
+	/// The bytes the queues hold against the bound: 0 with no bound.
+	#[cfg(test)]
+	pub(crate) fn queued_bytes(&self) -> u64 {
+		self.bound.as_ref().map_or(0, |bound| bound.held.load(Ordering::Acquire))
+	}
+
+	/// Wait until the queues hold no more than the byte bound. Called by a
+	/// commit once it has queued its notifications, before its statement
+	/// answers; returns at once with no bound.
+	///
+	/// Ends as well when the datastore shuts down, and when the queues go
+	/// [`LIVE_QUERY_QUEUE_STALL`] without a delivery (a reader waiting on the
+	/// writer that waits here). Cancel-safe: what was queued stays queued, in
+	/// order, and is delivered.
+	pub(crate) async fn wait_for_room(&self) {
+		// Boxed, and only for a commit that waits: the commit paths that await
+		// this keep their own futures small.
+		if let Some(bound) = &self.bound
+			&& !bound.has_room()
+		{
+			Box::pin(bound.wait_for_room()).await;
+		}
+	}
+
 	/// Queue `item` behind everything queued before it for the same node. Never
-	/// waits: the queues are unbounded, and hold what the broker has yet to
-	/// take.
+	/// waits and never drops: the queues hold what the broker has yet to take,
+	/// and a bound on them is kept by the commits waiting afterwards
+	/// ([`Self::wait_for_room`]).
 	pub(crate) fn enqueue(&self, item: RoutedNotification) {
 		let node = item.target_node_bytes();
-		let Some(item) = Self::try_enqueue(&self.queues.read(), node, item) else {
+		let charge = QueueCharge::take(self.bound.as_ref(), &item);
+		let Some(queued) = Self::try_enqueue(&self.queues.read(), node, (item, charge)) else {
 			return;
 		};
 		let mut queues = self.queues.write();
 		// Another caller may have started the queue since the read.
-		let Some(item) = Self::try_enqueue(&queues, node, item) else {
+		let Some(queued) = Self::try_enqueue(&queues, node, queued) else {
 			return;
 		};
-		let (sender, receiver) = async_channel::unbounded();
+		let (sender, receiver) = async_channel::unbounded::<Queued>();
 		let broker = Arc::clone(&self.broker);
 		common::rt::spawn_detached(async move {
-			while let Ok(item) = receiver.recv().await {
+			while let Ok((item, charge)) = receiver.recv().await {
 				broker.send(item).await;
+				// Given back once the broker has taken it.
+				drop(charge);
 			}
 		});
 		// The receiver is held by the task just started, so the queue is open.
-		let _ = sender.try_send(item);
+		let _ = sender.try_send(queued);
 		queues.insert(node, sender);
 	}
 
-	/// Queue `item` on `node`'s open queue, or hand it back when there is none.
+	/// Queue `queued` on `node`'s open queue, or hand it back when there is none.
 	fn try_enqueue(
-		queues: &HashMap<[u8; 16], Sender<RoutedNotification>>,
+		queues: &HashMap<[u8; 16], Sender<Queued>>,
 		node: [u8; 16],
-		item: RoutedNotification,
-	) -> Option<RoutedNotification> {
+		queued: Queued,
+	) -> Option<Queued> {
 		match queues.get(&node) {
-			Some(queue) => queue.try_send(item).err().map(|closed| closed.into_inner()),
-			None => Some(item),
+			Some(queue) => queue.try_send(queued).err().map(|closed| closed.into_inner()),
+			None => Some(queued),
 		}
 	}
 }
@@ -201,7 +495,8 @@ impl MessageBroker for OrderedBroker {
 	}
 
 	/// Queues `item` when called, so it is ordered by the call rather than by
-	/// when the returned future is first polled.
+	/// when the returned future is first polled. Never waits on the bound: the
+	/// commit that published the notifications waits for room.
 	fn send(&self, item: RoutedNotification) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
 		self.enqueue(item);
 		Box::pin(std::future::ready(()))
@@ -344,5 +639,186 @@ mod tests {
 		inner.gate.add_permits(2);
 		assert_eq!(next().await.result, Value::from_t(1i64));
 		assert_eq!(next().await.result, Value::from_t(3i64));
+	}
+
+	fn holding(held: [u8; 16]) -> (Arc<HoldingBroker>, async_channel::Receiver<Notification>) {
+		let (delivered, received) = async_channel::unbounded();
+		let inner = Arc::new(HoldingBroker {
+			held,
+			gate: tokio::sync::Semaphore::new(0),
+			delivered,
+		});
+		(inner, received)
+	}
+
+	fn sized(node: [u8; 16], text_bytes: usize) -> RoutedNotification {
+		let id = uuid::Uuid::from_bytes(node);
+		RoutedNotification::new(
+			id,
+			Notification::new(
+				id.into(),
+				None,
+				Action::Create,
+				Value::None,
+				Value::String("x".repeat(text_bytes)),
+			),
+		)
+	}
+
+	/// A notification weighs what its values hold, not a fixed slot: a large
+	/// result weighs at least its bytes, and little more.
+	#[test]
+	fn a_notification_is_weighed_by_its_values() {
+		let small = notification_bytes(&routed([1; 16], 1));
+		let large = notification_bytes(&sized([1; 16], 100_000));
+		assert!(small < 1_024, "a number weighs about the item itself: {small}");
+		assert!((100_000..101_024).contains(&large), "a 100,000-byte string: {large}");
+	}
+
+	/// Past the bound a publishing commit waits until the queues drain to it,
+	/// and nothing queued is dropped meanwhile.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_commit_waits_for_room_once_the_queues_pass_the_bound() {
+		let a = [1; 16];
+		let (inner, received) = holding(a);
+		let one = notification_bytes(&routed(a, 0));
+		let ordered = OrderedBroker::bounded(
+			Arc::clone(&inner) as Arc<dyn MessageBroker>,
+			Some(2 * one),
+			CancellationToken::new(),
+		);
+		// Two notifications fill the queues to the bound: a commit still answers.
+		ordered.enqueue(routed(a, 1));
+		ordered.enqueue(routed(a, 2));
+		assert_eq!(ordered.queued_bytes(), 2 * one);
+		tokio::time::timeout(Duration::from_secs(5), ordered.wait_for_room())
+			.await
+			.expect("at the bound a commit does not wait");
+
+		// A third passes it: the commit that queued it waits.
+		ordered.enqueue(routed(a, 3));
+		let waiting = {
+			let ordered = Arc::clone(&ordered);
+			tokio::spawn(async move { ordered.wait_for_room().await })
+		};
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		assert!(!waiting.is_finished(), "over the bound the commit waits");
+
+		// One delivery brings the queues back to the bound, and the commit answers.
+		inner.gate.add_permits(1);
+		tokio::time::timeout(Duration::from_secs(5), waiting)
+			.await
+			.expect("the drain lets the commit answer")
+			.expect("the wait ends");
+		inner.gate.add_permits(2);
+		for n in 1..=3i64 {
+			let notification = tokio::time::timeout(Duration::from_secs(5), received.recv())
+				.await
+				.expect("delivered")
+				.expect("the channel is open");
+			assert_eq!(notification.result, Value::from_t(n), "in order, none dropped");
+		}
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while ordered.queued_bytes() != 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("every delivery gives its bytes back");
+	}
+
+	/// A notification larger than the whole bound is queued all the same, and
+	/// the commit that published it answers once it alone has been delivered.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_notification_larger_than_the_bound_passes_alone() {
+		let (a, b) = ([1; 16], [2; 16]);
+		let (inner, received) = holding(a);
+		let ordered = OrderedBroker::bounded(
+			Arc::clone(&inner) as Arc<dyn MessageBroker>,
+			Some(1_024),
+			CancellationToken::new(),
+		);
+		ordered.enqueue(sized(b, 100_000));
+		tokio::time::timeout(Duration::from_secs(5), ordered.wait_for_room())
+			.await
+			.expect("the commit answers once its notification is delivered");
+		let notification = received.try_recv().expect("delivered before the commit answered");
+		assert_eq!(notification.result, Value::String("x".repeat(100_000)));
+		assert_eq!(ordered.queued_bytes(), 0);
+	}
+
+	/// A commit waiting for room stops waiting when the datastore shuts down,
+	/// and what it queued stays queued and is delivered.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_waiting_commit_ends_at_shutdown() {
+		let a = [1; 16];
+		let (inner, received) = holding(a);
+		let shutdown = CancellationToken::new();
+		let ordered = OrderedBroker::bounded(
+			Arc::clone(&inner) as Arc<dyn MessageBroker>,
+			Some(0),
+			shutdown.clone(),
+		);
+		ordered.enqueue(routed(a, 1));
+		let waiting = {
+			let ordered = Arc::clone(&ordered);
+			tokio::spawn(async move { ordered.wait_for_room().await })
+		};
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		assert!(!waiting.is_finished(), "over the bound the commit waits");
+		shutdown.cancel();
+		tokio::time::timeout(Duration::from_secs(5), waiting)
+			.await
+			.expect("shutdown ends the wait")
+			.expect("the wait ends");
+		inner.gate.add_permits(1);
+		let notification = tokio::time::timeout(Duration::from_secs(5), received.recv())
+			.await
+			.expect("still delivered")
+			.expect("the channel is open");
+		assert_eq!(notification.result, Value::from_t(1i64));
+	}
+
+	/// A reader that does not read for the stall time (here, never) cannot hold
+	/// a commit for ever: the commit goes on, the commits after it do not wait
+	/// until the next delivery, and after it they wait again.
+	#[tokio::test(start_paused = true)]
+	async fn a_reader_that_stops_reading_holds_no_commit_past_the_stall() {
+		let a = [1; 16];
+		let (inner, _received) = holding(a);
+		let ordered = OrderedBroker::bounded(
+			Arc::clone(&inner) as Arc<dyn MessageBroker>,
+			Some(0),
+			CancellationToken::new(),
+		);
+		ordered.enqueue(routed(a, 1));
+		ordered.enqueue(routed(a, 2));
+		tokio::time::timeout(LIVE_QUERY_QUEUE_STALL * 3, ordered.wait_for_room())
+			.await
+			.expect("the stall ends the wait");
+		tokio::time::timeout(Duration::from_millis(1), ordered.wait_for_room())
+			.await
+			.expect("while stalled a commit does not wait");
+
+		// A delivery shows the reader reads again: commits over the bound wait.
+		inner.gate.add_permits(1);
+		tokio::time::timeout(LIVE_QUERY_QUEUE_STALL, async {
+			while ordered.queued_bytes() == 2 * notification_bytes(&routed(a, 0)) {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("one delivered");
+		let waiting = {
+			let ordered = Arc::clone(&ordered);
+			tokio::spawn(async move { ordered.wait_for_room().await })
+		};
+		tokio::time::sleep(LIVE_QUERY_QUEUE_STALL / 2).await;
+		assert!(!waiting.is_finished(), "a delivery ends the stall");
+		inner.gate.add_permits(1);
+		tokio::time::timeout(LIVE_QUERY_QUEUE_STALL / 4, waiting)
+			.await
+			.expect("the drain lets the commit answer")
+			.expect("the wait ends");
 	}
 }

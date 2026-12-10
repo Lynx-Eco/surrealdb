@@ -55,6 +55,8 @@ mod definer_rights_test;
 #[cfg(all(test, feature = "kv-mem"))]
 mod live_notification_test;
 #[cfg(all(test, feature = "kv-mem"))]
+mod live_queue_bound_test;
+#[cfg(all(test, feature = "kv-mem"))]
 mod nested_matches_parity_test;
 #[cfg(test)]
 mod read_only_test;

@@ -53,6 +53,9 @@ pub struct Builder {
 	/// custom broker that owns it instead.
 	notify_channel: Option<Sender<PublicNotification>>,
 	live_query_broker: Option<Arc<dyn MessageBroker>>,
+	/// The bytes the live-query delivery queues may hold before a commit that
+	/// publishes notifications waits; see [`Builder::with_live_query_queue_bytes`].
+	live_query_queue_bytes: Option<u64>,
 	/// A host-provided source for `SHOW CHANGES`, consulted in place of the change-feed keyspace.
 	changefeed_source: Option<Arc<dyn ChangeFeedSource>>,
 	/// Public HTTP endpoint this datastore publishes for cross-node messaging
@@ -192,6 +195,7 @@ impl Builder {
 			shutdown: CancellationToken::new(),
 			notify_channel: None,
 			live_query_broker: None,
+			live_query_queue_bytes: None,
 			changefeed_source: None,
 			http_endpoint: None,
 			id: None,
@@ -421,9 +425,10 @@ impl Builder {
 	/// Adds a channel for receiving notifications from this datastore.
 	///
 	/// The channel's capacity is the caller's: the datastore never waits on it
-	/// in a commit. Notifications are queued, in commit order, on an unbounded
-	/// queue per node, and a task sends them into `channel`, waiting while it is
-	/// full; a burst over the capacity waits in that queue. A bounded channel
+	/// in a commit. Notifications are queued, in commit order, on a queue per
+	/// node, and a task sends them into `channel`, waiting while it is full; a
+	/// burst over the capacity waits in that queue, which is unbounded unless
+	/// [`Builder::with_live_query_queue_bytes`] bounds it. A bounded channel
 	/// allocates its slots when it is made
 	/// ([`NOTIFICATIONS_CHANNEL_SIZE`](surrealdb_cnf::NOTIFICATIONS_CHANNEL_SIZE)
 	/// is the size the server picks).
@@ -435,6 +440,29 @@ impl Builder {
 	/// Installs the broker used to deliver buffered live-query notifications after commit.
 	pub fn with_live_query_broker(mut self, broker: Arc<dyn MessageBroker>) -> Self {
 		self.live_query_broker = Some(broker);
+		self
+	}
+
+	/// Bounds the bytes the live-query delivery queues hold.
+	///
+	/// Each notification a commit publishes is queued, in commit order, until
+	/// the broker takes it (with [`Builder::with_notify`], until the channel
+	/// has room for it), weighed by an estimate of what its record and result
+	/// values hold. Once the queues hold more than `bytes`, a commit that
+	/// published notifications waits, after it has applied and before its
+	/// statement answers, until they hold no more. No notification is dropped:
+	/// a single one larger than the bound is queued and passes alone, and the
+	/// queues exceed the bound by at most the notifications of the commits
+	/// waiting. `0` makes each publishing commit wait until the queues are
+	/// empty.
+	///
+	/// A waiting commit stops waiting when the datastore shuts down, and when
+	/// the queues go a second without a delivery (a reader of the channel that
+	/// waits on a commit waiting here): commits then go on unbounded until the
+	/// next delivery. Unset, the queues are unbounded and no commit waits on
+	/// them.
+	pub fn with_live_query_queue_bytes(mut self, bytes: u64) -> Self {
+		self.live_query_queue_bytes = Some(bytes);
 		self
 	}
 
@@ -762,6 +790,11 @@ impl Builder {
 			);
 		}
 
+		// A commit waiting for room on the queues stops waiting at shutdown.
+		let queue_bytes = self.live_query_queue_bytes;
+		let live_query_broker = self
+			.live_query_broker
+			.map(|broker| OrderedBroker::bounded(broker, queue_bytes, shutdown.clone()));
 		let datastore = Datastore {
 			shutdown,
 			maintenance: parking_lot::Mutex::new(super::MaintenanceDriver::Undriven),
@@ -794,7 +827,7 @@ impl Builder {
 			dynamic_configuration,
 			slow_log: self.slow_log,
 			transaction_timeout: self.transaction_timeout,
-			live_query_broker: self.live_query_broker.map(OrderedBroker::new),
+			live_query_broker,
 			changefeed_source: self.changefeed_source,
 			live_query_router: Arc::new(LiveQueryRouter::new()),
 			scheduler: None,

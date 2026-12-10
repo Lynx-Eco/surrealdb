@@ -741,7 +741,7 @@ impl FlushOnCommit {
 impl CommitAction for FlushOnCommit {
 	fn run(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
 		crate::exec::vm::out_of_line_boxed(|| async move {
-			flush_live_query_notifications(self.0);
+			flush_live_query_notifications(self.0).wait_for_room().await;
 		})
 	}
 
@@ -1331,7 +1331,12 @@ pub(crate) fn install_broker(
 /// client makes one after another are delivered in the order of those commits. A context that
 /// outlives the commit may still hold a sender — a `KILL` queues its notification for after the
 /// commit — and what it sends later is queued as it arrives, behind everything queued here.
-pub(crate) fn flush_live_query_notifications(prepared: PreparedBroker) {
+///
+/// Answers the broker the notifications were queued on. The committing caller then awaits its
+/// [`OrderedBroker::wait_for_room`] before its statement answers, so that under the datastore's
+/// live-query queue bound a commit that publishes waits for the subscribers to drain.
+#[must_use = "a publishing commit waits for room on the broker before it answers"]
+pub(crate) fn flush_live_query_notifications(prepared: PreparedBroker) -> Arc<OrderedBroker> {
 	let PreparedBroker {
 		receiver,
 		delivery,
@@ -1347,13 +1352,15 @@ pub(crate) fn flush_live_query_notifications(prepared: PreparedBroker) {
 		delivery.enqueue(item);
 	}
 	if closed {
-		return;
+		return delivery;
 	}
+	let late = Arc::clone(&delivery);
 	common::rt::spawn_detached(async move {
 		while let Ok(item) = receiver.recv().await {
-			delivery.enqueue(item);
+			late.enqueue(item);
 		}
 	});
+	delivery
 }
 
 /// Install a fresh [`StatementCounters`] and the statement clock on `ctx` for the next top-level
@@ -1600,7 +1607,7 @@ impl Executor {
 	async fn commit_and_flush(txn: &Transaction, receiver: Option<PreparedBroker>) -> Result<()> {
 		commit_statement(txn).await?;
 		if let Some(prepared) = receiver {
-			flush_live_query_notifications(prepared);
+			flush_live_query_notifications(prepared).wait_for_room().await;
 		}
 		Ok(())
 	}
@@ -4774,7 +4781,7 @@ impl Executor {
 						// Flush buffered notifications only after COMMIT succeeds. Rollback and
 						// failed COMMIT paths drop the receiver without delivery.
 						if let Some(prepared) = receiver {
-							flush_live_query_notifications(prepared);
+							flush_live_query_notifications(prepared).wait_for_room().await;
 						}
 
 						// COMMIT returns NONE
