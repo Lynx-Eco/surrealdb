@@ -1446,6 +1446,10 @@ pub struct Transaction {
 	// transaction. A synchronous mutex: never held across an await.
 	changefeed_reservation:
 		parking_lot::Mutex<Option<crate::changefeed_inflight::ChangefeedReservation>>,
+	// LYNX PATCH (memory plan b5, #20): what the transaction holds until it is
+	// dropped ([`Self::hold_until_dropped`]). A synchronous mutex: never held
+	// across an await.
+	held_until_dropped: parking_lot::Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
 	/// The state only a transaction that writes, keeps save points, builds indexes or
 	/// draws sequences holds ([`ColdState`]), made on its first use: every other
 	/// transaction opens, closes and drops without it.
@@ -3178,6 +3182,7 @@ impl Transaction {
 			after_commit_build_mode: AfterCommitBuildMode::None,
 			// LYNX PATCH (sync-plan D3): no reservation until `store_changes`.
 			changefeed_reservation: parking_lot::Mutex::new(None),
+			held_until_dropped: parking_lot::Mutex::new(Vec::new()),
 		}
 	}
 
@@ -3778,6 +3783,16 @@ impl Transaction {
 		for buffer in &live {
 			f(buffer.as_ref());
 		}
+	}
+
+	// LYNX PATCH (memory plan b5, #20).
+	/// Hold `guard` until this transaction is dropped, whether it committed,
+	/// rolled back or neither, and drop it then: a guard whose `Drop` wakes a
+	/// waiter tells it the transaction is gone. Dropped after the last
+	/// reference to the transaction, so a waiter woken by it that holds a
+	/// [`std::sync::Weak`] to the transaction finds it gone.
+	pub fn hold_until_dropped(&self, guard: Box<dyn std::any::Any + Send + Sync>) {
+		self.held_until_dropped.lock().push(guard);
 	}
 
 	/// Records that this transaction has defined `sq`, so a draw from it is
@@ -12501,6 +12516,7 @@ impl Transaction {
 			after_commit_build_mode: AfterCommitBuildMode::None,
 			// LYNX PATCH (sync-plan D3): a speculation's view never commits.
 			changefeed_reservation: parking_lot::Mutex::new(None),
+			held_until_dropped: parking_lot::Mutex::new(Vec::new()),
 		};
 		Some(Speculation {
 			base: Arc::clone(self),
