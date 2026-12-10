@@ -585,7 +585,8 @@ impl DefaultBroker {
 	/// Hand every notification buffered so far to `delivery` in the order it
 	/// was queued, and switch to forwarding any close-time notifications sent
 	/// afterwards directly behind them.
-	pub(crate) fn flush(&self) {
+	/// Returns whether this flush queued a notification for this commit.
+	pub(crate) fn flush(&self) -> bool {
 		let items = match std::mem::replace(&mut *self.state.lock(), BrokerState::Flushed) {
 			BrokerState::Buffering {
 				items,
@@ -593,9 +594,11 @@ impl DefaultBroker {
 			} => items,
 			BrokerState::Flushed | BrokerState::Closed => Vec::new(),
 		};
+		let published = !items.is_empty();
 		for item in items {
 			self.delivery.enqueue(item);
 		}
+		published
 	}
 
 	/// Discard any buffered notifications that were never flushed, and refuse
