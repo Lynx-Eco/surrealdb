@@ -21865,6 +21865,24 @@ async fn a_dropped_statement_transaction_releases_its_build() -> Result<()> {
 	Ok(())
 }
 
+/// Quiet index keepers for this process while held, as an embedder's
+/// `with_quiet_index_keepers(true)` asks; dropped, the waits poll and heartbeat
+/// again, so a test run in a shared process leaves the switch as it found it.
+struct QuietKeepers;
+
+impl QuietKeepers {
+	fn on() -> Self {
+		super::set_quiet_keepers(true);
+		Self
+	}
+}
+
+impl Drop for QuietKeepers {
+	fn drop(&mut self) {
+		super::set_quiet_keepers(false);
+	}
+}
+
 /// On a store this process writes alone, a published build's keeper waits for
 /// its statement without waking: no poll and no heartbeat while the statement
 /// stays open. Its owner, kept by a live keeper, is not judged lapsed here
@@ -21873,7 +21891,7 @@ async fn a_dropped_statement_transaction_releases_its_build() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_keeper_on_a_sole_writer_store_waits_without_waking() -> Result<()> {
 	// The embedder asked for quiet keepers (`with_quiet_index_keepers`).
-	super::set_quiet_keepers(true);
+	let _quiet = QuietKeepers::on();
 	let (ds, session) = new_index_test_ds().await?;
 	execute_all(&ds, &session, "DEFINE INDEX cx ON t COUNT; CREATE t:1; CREATE t:2;").await?;
 	let (ns, db, table, ix) = get_table_index(&ds, "t", "cx").await?;
@@ -21923,7 +21941,7 @@ async fn a_keeper_on_a_sole_writer_store_waits_without_waking() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_statement_transaction_wakes_its_keeper() -> Result<()> {
 	// The embedder asked for quiet keepers (`with_quiet_index_keepers`).
-	super::set_quiet_keepers(true);
+	let _quiet = QuietKeepers::on();
 	let (ds, session) = new_index_test_ds().await?;
 	execute_all(&ds, &session, "DEFINE INDEX cx ON t COUNT; CREATE t:1;").await?;
 	let (ns, db, table, ix) = get_table_index(&ds, "t", "cx").await?;

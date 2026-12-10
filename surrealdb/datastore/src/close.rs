@@ -31,12 +31,31 @@ use web_time::Instant;
 pub trait CommitAction: Send + Sync + 'static {
 	fn run(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
+	// LYNX PATCH (memory plan b5, item 8).
+	/// Run the action, and answer a wait its committer owes after the commit:
+	/// one the transaction awaits only once every commit action has run and the
+	/// commit's triggers have notified, so the wait holds up none of them, and
+	/// a committer that stops waiting skips only that wait. The default runs
+	/// [`Self::run`] and owes none.
+	fn run_then_wait(
+		self: Box<Self>,
+	) -> Pin<Box<dyn Future<Output = Option<AfterActionsWait>> + Send>> {
+		Box::pin(async move {
+			self.run().await;
+			None
+		})
+	}
+
 	/// What the action answers to, which decides whether a save point rollback
 	/// drops it. There is no default: an action dropped when it was owed leaves
 	/// cleanup undone, and one kept when it was not acts on a change that never
 	/// committed, so each action states which it is.
 	fn scope(&self) -> ActionScope;
 }
+
+/// A wait a [`CommitAction`] owes its committer once every commit action has
+/// run and the commit's triggers have notified ([`CommitAction::run_then_wait`]).
+pub type AfterActionsWait = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// What a [`CommitAction`] or [`RollbackAction`] answers to, which decides what
 /// a rollback to a save point opened before it was queued does with it.

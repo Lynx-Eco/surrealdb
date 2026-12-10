@@ -3735,7 +3735,7 @@ impl Transaction {
 			);
 		}
 		self.discard_rollback_actions().await;
-		self.run_commit_actions().await;
+		let waits = self.run_commit_actions().await;
 		if self.trigger_async_event.load(Ordering::Relaxed) {
 			// Notify after commit so queued events are visible to workers.
 			self.triggers.async_event_queued();
@@ -3762,6 +3762,11 @@ impl Transaction {
 			self.triggers.reclaim.notify_one();
 		}
 		self.emit_transaction_event(Outcome::Success);
+		// LYNX PATCH (memory plan b5, item 8): what the commit actions owe their
+		// committer, last, so that no action and no trigger waits on it.
+		for wait in waits {
+			wait.await;
+		}
 		Ok(())
 	}
 
@@ -13220,15 +13225,21 @@ impl Transaction {
 	/// Run every queued commit action.
 	///
 	/// Invoked after a successful commit, so everything they name is durably in
-	/// place. Infallible by contract; an action logs its own failures.
-	async fn run_commit_actions(&self) {
+	/// place. Infallible by contract; an action logs its own failures. Answers
+	/// the waits the actions owe their committer
+	/// ([`CommitAction::run_then_wait`]), for the commit to await last.
+	async fn run_commit_actions(&self) -> Vec<crate::close::AfterActionsWait> {
 		let actions = {
 			let mut pending = self.commit_actions.lock();
 			std::mem::take(&mut *pending)
 		};
+		let mut waits = Vec::new();
 		for action in actions {
-			action.run().await;
+			if let Some(wait) = action.run_then_wait().await {
+				waits.push(wait);
+			}
 		}
+		waits
 	}
 
 	/// Drop the queued commit actions and after-commit waits without running

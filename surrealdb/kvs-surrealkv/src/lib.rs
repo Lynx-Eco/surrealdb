@@ -68,7 +68,7 @@ static BACKGROUND: OnceLock<(tokio::runtime::Runtime, usize)> = OnceLock::new();
 /// The background runtime, built with `requested` workers (at least one) unless it exists.
 #[cfg(not(target_family = "wasm"))]
 fn background(requested: usize) -> &'static tokio::runtime::Runtime {
-	let requested = requested.max(1);
+	let requested = requested.clamp(1, cnf::MAX_BACKGROUND_WORKERS);
 	let (runtime, workers) = BACKGROUND.get_or_init(|| {
 		info!(target: TARGET, "Starting the SurrealKV background runtime with {requested} workers");
 		let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2370,13 +2370,21 @@ mod interval_flusher_test {
 	/// configuration, and never has fewer than one worker.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn the_first_datastore_sizes_the_background_runtime() {
+		// The runtime is the process's: this holds where the test has its process
+		// (nextest), as the first open is then this one.
 		let fs = FileSystem::memory();
-		let ds = Datastore::new_in_file_system(fs, interval_config(Duration::from_secs(1)))
-			.await
-			.unwrap();
-		let workers = background_workers().expect("the first open built the runtime");
-		assert!(workers >= 1, "{workers}");
-		assert_eq!(background(workers).metrics().num_workers(), workers);
+		let config = SurrealKvConfig {
+			background_workers: 3,
+			..interval_config(Duration::from_secs(1))
+		};
+		let ds = Datastore::new_in_file_system(fs, config).await.unwrap();
+		assert_eq!(background_workers(), Some(3), "the first open's count sizes the runtime");
+		assert_eq!(background(3).metrics().num_workers(), 3);
+		assert_eq!(
+			background(8).metrics().num_workers(),
+			3,
+			"a later open keeps the runtime as it was built"
+		);
 		Datastore::shutdown(&ds).await.unwrap();
 	}
 }
