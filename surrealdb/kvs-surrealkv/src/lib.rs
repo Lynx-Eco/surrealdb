@@ -4,19 +4,22 @@
 #[cfg(not(target_family = "wasm"))]
 mod background_flusher;
 mod cnf;
+mod commit_marks;
 mod cursor;
 mod snapshot;
 
-use std::sync::Arc;
+use std::any::{Any, TypeId};
 #[cfg(not(target_family = "wasm"))]
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 #[cfg(not(target_family = "wasm"))]
 use background_flusher::BackgroundFlusher;
 use chrono::{DateTime, Utc};
-pub use cnf::SurrealKvConfig;
+pub use cnf::{DEFAULT_BACKGROUND_WORKERS, SurrealKvConfig};
+use commit_marks::CommitMarks;
 use snapshot::SurrealKvSnapshot;
 use surrealdb_kvs::api::{
 	BoxFut, GetMultiResult, KeysResult, RangeKeyVisitor, ScanChunkStats, ScanCursorVals,
@@ -29,8 +32,9 @@ use surrealdb_kvs::timestamp::{
 	BoxTimeStamp, BoxTimeStampImpl, MAX_TIMESTAMP_BYTES, TimeStamp, TimeStampImpl,
 };
 use surrealdb_kvs::{
-	Direction, Key, KeyRange, Metrics, SavepointStack, Snapshot, TransactionBuilder,
-	TransactionType, Val,
+	Direction, Key, KeyRange, Metrics, SavepointStack, Snapshot, StorageMemory,
+	StorageMemoryHandle, StorageMemoryOps, StorageRelease, TransactionBuilder, TransactionType,
+	Val,
 };
 use surrealkv::{
 	CompactRangeOptions, Durability, HistoryOptions, LSMIterator, Mode, Options, Transaction as Tx,
@@ -43,12 +47,7 @@ use tracing::{error, info, instrument, warn};
 
 const TARGET: &str = "surrealdb::core::kvs::surrealkv";
 
-/// Worker threads of [`BACKGROUND`]: one for each long-lived task a tree starts (the commit
-/// flusher, the memtable flush and the level compaction), and one to spare.
-#[cfg(not(target_family = "wasm"))]
-const BACKGROUND_WORKERS: usize = 4;
-
-/// The runtime that SurrealKV's background tasks run on.
+/// The runtime that SurrealKV's background tasks run on, with the worker count it was built with.
 ///
 /// A tree starts its background tasks on the runtime it is built on, and its memtable flush and
 /// level compaction run their merges inline, holding the worker that polls them for as long as a
@@ -56,16 +55,46 @@ const BACKGROUND_WORKERS: usize = 4;
 /// and the tasks woken on that worker waited with it: since the compaction runs merge after merge
 /// until nothing more moves down a level, a query or an index build running beside a write
 /// backlog lost a worker to it for minutes at a time. Every tree is built on this runtime instead,
-/// so that work stays off the workers that serve queries.
+/// so that work stays off the workers that serve queries. The interval flusher of a datastore
+/// opened with `sync=<interval>` runs on it too ([`background_flusher`]).
+///
+/// The runtime is one per process, built by the first datastore opened, at the worker count that
+/// datastore's configuration asks for (`surrealkv_background_workers`); every later datastore
+/// uses it as it is. See [`SurrealKvConfig::background_workers`] for what a count below
+/// [`DEFAULT_BACKGROUND_WORKERS`] costs.
 #[cfg(not(target_family = "wasm"))]
-static BACKGROUND: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-	tokio::runtime::Builder::new_multi_thread()
-		.worker_threads(BACKGROUND_WORKERS)
-		.thread_name("surrealkv-background")
-		.enable_all()
-		.build()
-		.expect("the SurrealKV background runtime starts")
-});
+static BACKGROUND: OnceLock<(tokio::runtime::Runtime, usize)> = OnceLock::new();
+
+/// The background runtime, built with `requested` workers (at least one) unless it exists.
+#[cfg(not(target_family = "wasm"))]
+fn background(requested: usize) -> &'static tokio::runtime::Runtime {
+	let requested = requested.max(1);
+	let (runtime, workers) = BACKGROUND.get_or_init(|| {
+		info!(target: TARGET, "Starting the SurrealKV background runtime with {requested} workers");
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(requested)
+			.thread_name("surrealkv-background")
+			.enable_all()
+			.build()
+			.expect("the SurrealKV background runtime starts");
+		(runtime, requested)
+	});
+	if *workers != requested {
+		info!(
+			target: TARGET,
+			"The SurrealKV background runtime keeps the {workers} workers it was built with; \
+			 {requested} were asked for"
+		);
+	}
+	runtime
+}
+
+/// The worker count of the process's SurrealKV background runtime, or `None` before the first
+/// datastore is opened.
+#[cfg(not(target_family = "wasm"))]
+pub fn background_workers() -> Option<usize> {
+	BACKGROUND.get().map(|(_, workers)| *workers)
+}
 
 /// Convert a SurrealKV engine error into the generic KVS error type.
 #[expect(
@@ -185,6 +214,10 @@ pub struct Datastore {
 	sync: bool,
 	/// Set once shutdown has begun, after which no commit is applied
 	shutting_down: Arc<AtomicBool>,
+	/// What the interval flusher reads to skip a sync when nothing was committed
+	marks: Arc<CommitMarks>,
+	/// The storage memory capability published through `extension`
+	storage_memory: Arc<StorageMemoryHandle>,
 	/// The mounted origin private file system, released after the tree is
 	/// closed
 	#[cfg(target_family = "wasm")]
@@ -218,6 +251,8 @@ pub struct Transaction {
 	sync: bool,
 	/// Set once the datastore has begun shutting down
 	shutting_down: Arc<AtomicBool>,
+	/// The datastore's commit marks, which each commit bumps
+	marks: Arc<CommitMarks>,
 }
 
 impl Transaction {
@@ -267,7 +302,13 @@ impl Transaction {
 		// before anything is written. It is reported as `Error::Shutdown` too, so
 		// that callers treat the commit as interrupted by the shutdown rather
 		// than as failed.
-		inner.commit().await.map_err(|e| {
+		// The mark is counted once the commit call has returned, whatever it
+		// returned, so that the interval flusher syncs what it may have logged; a
+		// caller that stops waiting drops it unfinished (see `CommitMarks`).
+		let mark = self.marks.begin();
+		let committed = inner.commit().await;
+		mark.finish();
+		committed.map_err(|e| {
 			if let surrealkv::Error::PipelineStall = e
 				&& self.shutting_down.load(Ordering::Acquire)
 			{
@@ -357,11 +398,43 @@ impl Datastore {
 			);
 		}
 		// Build the database, on the runtime its background tasks are to run on
+		let runtime = background(config.background_workers);
 		let db = {
-			let _background = BACKGROUND.enter();
+			let _background = runtime.enter();
 			TreeBuilder::with_options(opts).build().map_err(|e| Error::Datastore(e.to_string()))?
 		};
+		Ok(Self::with_tree(db, &config, runtime))
+	}
 
+	/// A database in `fs` (the memory file system of a test), at the path `db`. The tree's own
+	/// background tasks run on the caller's runtime; the interval flusher on the background
+	/// runtime, as for a database on disk.
+	#[cfg(all(test, not(target_family = "wasm")))]
+	async fn new_in_file_system(
+		fs: surrealkv::FileSystem,
+		config: SurrealKvConfig,
+	) -> Result<Datastore> {
+		surrealdb_kvs::threadpool::initialise_with(config.threadpool_size);
+		let opts = Self::options(&config).with_path("db".into()).with_file_system(fs);
+		let runtime = background(config.background_workers);
+		let db = TreeBuilder::with_options(opts)
+			.build_async()
+			.await
+			.map_err(|e| Error::Datastore(e.to_string()))?;
+		Ok(Self::with_tree(db, &config, runtime))
+	}
+
+	/// The datastore over the tree `db` just built, with the interval flusher its sync mode asks
+	/// for on `runtime`.
+	#[cfg(not(target_family = "wasm"))]
+	fn with_tree(
+		db: Tree,
+		config: &SurrealKvConfig,
+		runtime: &'static tokio::runtime::Runtime,
+	) -> Datastore {
+		let db = Arc::new(db);
+		let marks = Arc::new(CommitMarks::default());
+		let shutting_down = Arc::new(AtomicBool::new(false));
 		// Create sync components based on sync mode
 		let background_flusher = match config.sync_mode {
 			SyncMode::Every => {
@@ -370,22 +443,29 @@ impl Datastore {
 			}
 			SyncMode::Interval(interval) => {
 				info!(target: TARGET, "Sync mode: background syncing on interval ({}ms)", interval.as_millis());
-				Some(Arc::new(BackgroundFlusher::new(db.clone(), interval)?))
+				Some(Arc::new(BackgroundFlusher::new(
+					runtime,
+					Arc::downgrade(&db),
+					Arc::clone(&marks),
+					interval,
+				)))
 			}
 			SyncMode::Never => {
 				info!(target: TARGET, "Sync mode: never (handled by the OS)");
 				None
 			}
 		};
-
+		let storage_memory = SurrealKvMemory::handle(&db, config, &shutting_down);
 		// Create and return the datastore
-		Ok(Datastore {
-			db: Arc::new(db),
+		Datastore {
+			db,
 			versioned: config.versioned,
 			sync: matches!(config.sync_mode, SyncMode::Every),
-			shutting_down: Arc::new(AtomicBool::new(false)),
+			shutting_down,
+			marks,
+			storage_memory,
 			background_flusher,
-		})
+		}
 	}
 
 	/// Open a new database in the browser's origin private file system.
@@ -455,6 +535,8 @@ impl Datastore {
 			// made durable per transaction (sync=every) or by the interval flusher
 			let db = Arc::new(db);
 			let flusher_stopped = Arc::new(AtomicBool::new(false));
+			let marks = Arc::new(CommitMarks::default());
+			let shutting_down = Arc::new(AtomicBool::new(false));
 			match config.sync_mode {
 				SyncMode::Every => {
 					info!(target: TARGET, "Sync mode: flush the log on every transaction commit");
@@ -462,19 +544,28 @@ impl Datastore {
 				SyncMode::Interval(interval) => {
 					info!(target: TARGET, "Sync mode: flush the log on an interval ({}ms)", interval.as_millis());
 					// The task holds the tree weakly, so that dropping the datastore without
-					// `shutdown` is not kept open by the flusher: the task ends on its next tick
+					// `shutdown` is not kept open by the flusher: the task ends on its next tick.
+					// A tick with nothing committed since the last flush that succeeded flushes
+					// nothing (`CommitMarks`).
 					let (db, stopped) = (Arc::downgrade(&db), Arc::clone(&flusher_stopped));
+					let marks = Arc::clone(&marks);
 					common::rt::spawn_detached(async move {
 						loop {
 							common::time::sleep(interval).await;
 							if stopped.load(Ordering::Acquire) {
 								break;
 							}
+							let Some(seen) = marks.sync_due() else {
+								continue;
+							};
 							let Some(db) = db.upgrade() else {
 								break;
 							};
-							if let Err(e) = db.flush_wal(true) {
-								error!(target: TARGET, "An error occurred flushing the WAL buffer: {e}");
+							match db.flush_wal(true) {
+								Ok(()) => marks.synced(seen),
+								Err(e) => {
+									error!(target: TARGET, "An error occurred flushing the WAL buffer: {e}");
+								}
 							}
 						}
 					});
@@ -483,12 +574,15 @@ impl Datastore {
 					info!(target: TARGET, "Sync mode: handled by the browser");
 				}
 			}
+			let storage_memory = SurrealKvMemory::handle(&db, &config, &shutting_down);
 			// Create and return the datastore
 			Ok(Datastore {
 				db,
 				versioned: config.versioned,
 				sync: matches!(config.sync_mode, SyncMode::Every),
-				shutting_down: Arc::new(AtomicBool::new(false)),
+				shutting_down,
+				marks,
+				storage_memory,
 				fs,
 				flusher_stopped,
 			})
@@ -509,7 +603,7 @@ impl Datastore {
 		// Wait for the background flusher to finish
 		#[cfg(not(target_family = "wasm"))]
 		if let Some(background_flusher) = &self.background_flusher {
-			background_flusher.shutdown()?;
+			background_flusher.shutdown().await;
 		}
 		// LYNX PATCH (t_e443e6c506cc): a WAL that could not be flushed and a
 		// tree that could not be closed are the caller's to know, as the files
@@ -556,7 +650,90 @@ impl Datastore {
 			savepoints: RwLock::new(SavepointStack::default()),
 			sync: self.sync,
 			shutting_down: Arc::clone(&self.shutting_down),
+			marks: Arc::clone(&self.marks),
 		}))
+	}
+}
+
+/// The storage memory capability of a SurrealKV datastore ([`StorageMemoryOps`]).
+///
+/// SurrealKV 1.4 (b16db0a) gives an embedder neither the weight of its block cache nor the bytes
+/// of its memtables, and no call that empties the block cache: the cache and the memory
+/// controller that counts the memtables are private to the tree. So the report carries the two
+/// capacities this datastore configured, and the release writes the memtables out (a public
+/// `compact_range` that flushes and merges nothing) but cannot empty the block cache.
+struct SurrealKvMemory {
+	/// Held weakly: a capability a caller keeps does not keep the database open.
+	db: Weak<Tree>,
+	block_cache_capacity: u64,
+	memtable_capacity: u64,
+	shutting_down: Arc<AtomicBool>,
+}
+
+impl SurrealKvMemory {
+	fn handle(
+		db: &Arc<Tree>,
+		config: &SurrealKvConfig,
+		shutting_down: &Arc<AtomicBool>,
+	) -> Arc<StorageMemoryHandle> {
+		Arc::new(StorageMemoryHandle(Arc::new(SurrealKvMemory {
+			db: Arc::downgrade(db),
+			block_cache_capacity: config.block_cache_capacity,
+			memtable_capacity: u64::try_from(config.max_memtable_size).unwrap_or(u64::MAX),
+			shutting_down: Arc::clone(shutting_down),
+		})))
+	}
+}
+
+impl StorageMemoryOps for SurrealKvMemory {
+	/// The capacities only: SurrealKV counts what its block cache and memtables hold but does not
+	/// say. A memtable's arena is allocated at its full size when the memtable is made, so the
+	/// active memtable takes `memtable_capacity` from the allocator however little of it is
+	/// written, and the memtables waiting to be written out take as much each.
+	fn storage_memory(&self) -> StorageMemory {
+		StorageMemory {
+			block_cache_bytes: None,
+			block_cache_capacity: Some(self.block_cache_capacity),
+			memtable_bytes: None,
+			memtable_capacity: Some(self.memtable_capacity),
+		}
+	}
+
+	/// Writes the memtables out to level-0 tables when `flush_memtable` is set, merging nothing:
+	/// the memtable that held data is freed once written out, and a fresh one, whose pages are not
+	/// yet touched, takes its place. The block cache stays as it is: SurrealKV has no public call
+	/// that empties it. A datastore that is shutting down, or whose tree is gone, releases
+	/// nothing.
+	fn release_storage_memory(&self, flush_memtable: bool) -> BoxFut<'_, Result<StorageRelease>> {
+		Box::pin(async move {
+			if !flush_memtable || self.shutting_down.load(Ordering::Acquire) {
+				return Ok(StorageRelease::default());
+			}
+			let Some(db) = self.db.upgrade() else {
+				return Ok(StorageRelease::default());
+			};
+			let flush = move || -> Result<()> {
+				let options = CompactRangeOptions {
+					flush_memtable: true,
+					target_level: Some(0),
+					rewrite_bottommost: false,
+				};
+				db.compact_range(None, None, &options).map_err(kvs_error)
+			};
+			#[cfg(not(target_family = "wasm"))]
+			{
+				// Blocking file I/O, so it runs off the async workers
+				affinitypool::spawn(flush).await?;
+			}
+			#[cfg(target_family = "wasm")]
+			{
+				flush()?;
+			}
+			Ok(StorageRelease {
+				block_cache_cleared: false,
+				memtable_flushed: true,
+			})
+		})
 	}
 }
 
@@ -583,6 +760,12 @@ impl TransactionBuilder for Datastore {
 
 	fn collect_u64_metric(&self, _metric: &str) -> Option<u64> {
 		None
+	}
+
+	/// Publishes [`StorageMemoryHandle`].
+	fn extension(&self, id: TypeId) -> Option<Arc<dyn Any + Send + Sync>> {
+		(id == TypeId::of::<StorageMemoryHandle>())
+			.then(|| Arc::clone(&self.storage_memory) as Arc<dyn Any + Send + Sync>)
 	}
 }
 
@@ -2068,6 +2251,203 @@ mod written_by_3x_test {
 		);
 		let again = Datastore::shutdown(&ds).await;
 		assert!(again.is_ok(), "a second shutdown of a closed tree: {again:?}");
+		drop(ds);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[allow(clippy::unwrap_used)]
+mod interval_flusher_test {
+	use std::time::Instant;
+
+	use surrealkv::{CrashMode, FileSystem};
+
+	use super::*;
+
+	/// The longest a test waits for the flusher; each wait ends as soon as the sync is seen.
+	const SETTLE: Duration = Duration::from_secs(10);
+
+	fn interval_config(interval: Duration) -> SurrealKvConfig {
+		SurrealKvConfig {
+			sync_mode: SyncMode::Interval(interval),
+			block_cache_capacity: 16 * 1024 * 1024,
+			max_memtable_size: 4 * 1024 * 1024,
+			..SurrealKvConfig::default()
+		}
+	}
+
+	async fn commit(ds: &Datastore, key: &[u8]) {
+		let tx = ds.transaction(TransactionType::Write).await.unwrap();
+		tx.set(Key::from(key), b"v".to_vec()).await.unwrap();
+		tx.commit().await.unwrap();
+	}
+
+	async fn present(ds: &Datastore, key: &[u8]) -> bool {
+		let tx = ds.transaction(TransactionType::Read).await.unwrap();
+		let found = tx.get(Key::from(key), None).await.unwrap().is_some();
+		tx.cancel().await.unwrap();
+		found
+	}
+
+	/// Waits until the flusher has made a sync after `syncs` and the log is clean.
+	async fn wait_for_sync_after(ds: &Datastore, syncs: u64) {
+		let deadline = Instant::now() + SETTLE;
+		while ds.marks.syncs() <= syncs || ds.marks.commits() == 0 {
+			assert!(Instant::now() < deadline, "the flusher made no sync in time");
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+	}
+
+	/// What a crash at this instant leaves of `fs`: only what was synced. The datastore is then
+	/// ended the way a crash ends it, with nothing flushed, synced or closed.
+	fn crash(ds: Datastore, fs: &FileSystem) -> FileSystem {
+		let image = fs.simulate_crash(CrashMode::LoseUnsynced).unwrap();
+		ds.db.abandon();
+		drop(ds);
+		image
+	}
+
+	/// WHY (kill test of the flusher's "clean" judgement): the flusher skips a tick when nothing
+	/// was committed since its last sync. A judgement that were ever "clean" with a commit in the
+	/// log and not synced would lose that commit at a crash. Two commits, each in its own
+	/// interval, then a crash that keeps only what was synced: both are there after the reopen.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn every_commit_between_ticks_survives_a_crash_after_the_next_tick() {
+		let config = interval_config(Duration::from_millis(20));
+		let fs = FileSystem::memory();
+		let ds = Datastore::new_in_file_system(fs.clone(), config.clone()).await.unwrap();
+		commit(&ds, b"first").await;
+		wait_for_sync_after(&ds, 0).await;
+		let syncs = ds.marks.syncs();
+		commit(&ds, b"second").await;
+		wait_for_sync_after(&ds, syncs).await;
+		let image = crash(ds, &fs);
+
+		let reopened = Datastore::new_in_file_system(image, config).await.unwrap();
+		assert!(present(&reopened, b"first").await, "the first commit was lost");
+		assert!(present(&reopened, b"second").await, "the commit between two ticks was lost");
+		Datastore::shutdown(&reopened).await.unwrap();
+	}
+
+	/// WHY: the control of the test above. A commit no tick has synced yet (the interval is an
+	/// hour) is lost at the same crash, so the test above would see a sync the flusher skipped.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_commit_no_tick_synced_is_lost_at_a_crash() {
+		let config = interval_config(Duration::from_secs(3600));
+		let fs = FileSystem::memory();
+		let ds = Datastore::new_in_file_system(fs.clone(), config.clone()).await.unwrap();
+		commit(&ds, b"unsynced").await;
+		assert_eq!(ds.marks.syncs(), 0);
+		let image = crash(ds, &fs);
+
+		let reopened = Datastore::new_in_file_system(image, config).await.unwrap();
+		assert!(!present(&reopened, b"unsynced").await, "the crash image kept an unsynced commit");
+		Datastore::shutdown(&reopened).await.unwrap();
+	}
+
+	/// WHY: a store at rest made two fsyncs on every 200 ms tick (300 wakes a minute on an
+	/// iPhone, the b5 idle survey). Ticks with nothing committed since the last sync make none.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn idle_ticks_sync_nothing() {
+		let interval = Duration::from_millis(10);
+		let fs = FileSystem::memory();
+		let ds = Datastore::new_in_file_system(fs, interval_config(interval)).await.unwrap();
+		commit(&ds, b"once").await;
+		wait_for_sync_after(&ds, 0).await;
+		let syncs = ds.marks.syncs();
+		// Ten ticks with nothing committed
+		tokio::time::sleep(interval * 10).await;
+		assert_eq!(ds.marks.syncs(), syncs, "an idle tick synced");
+		Datastore::shutdown(&ds).await.unwrap();
+	}
+
+	/// WHY: the background runtime is sized by the first datastore of the process, from its
+	/// configuration, and never has fewer than one worker.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_first_datastore_sizes_the_background_runtime() {
+		let fs = FileSystem::memory();
+		let ds = Datastore::new_in_file_system(fs, interval_config(Duration::from_secs(1)))
+			.await
+			.unwrap();
+		let workers = background_workers().expect("the first open built the runtime");
+		assert!(workers >= 1, "{workers}");
+		assert_eq!(background(workers).metrics().num_workers(), workers);
+		Datastore::shutdown(&ds).await.unwrap();
+	}
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[allow(clippy::unwrap_used)]
+mod storage_memory_test {
+	use super::*;
+
+	fn scratch(name: &str) -> std::path::PathBuf {
+		std::env::temp_dir().join(format!(
+			"surrealkv_{name}_{}_{}",
+			std::process::id(),
+			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+		))
+	}
+
+	fn tables(dir: &std::path::Path) -> usize {
+		std::fs::read_dir(dir.join("sstables")).map(|entries| entries.count()).unwrap_or(0)
+	}
+
+	fn handle(ds: &Datastore) -> Arc<StorageMemoryHandle> {
+		TransactionBuilder::extension(ds, TypeId::of::<StorageMemoryHandle>())
+			.expect("a SurrealKV datastore publishes its storage memory")
+			.downcast::<StorageMemoryHandle>()
+			.expect("the handle's type")
+	}
+
+	/// WHY: an embedder counts the store's memory in its sample and gives it back in the
+	/// background. The report carries the configured capacities (SurrealKV says no more), and the
+	/// release writes the memtable out to a table, after which every key still reads.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_report_names_the_capacities_and_the_release_writes_the_memtable_out() {
+		let dir = scratch("storage_memory");
+		let path = dir.to_string_lossy().into_owned();
+		let config = SurrealKvConfig {
+			block_cache_capacity: 16 * 1024 * 1024,
+			max_memtable_size: 4 * 1024 * 1024,
+			..SurrealKvConfig::default()
+		};
+		let ds = Datastore::new(&path, config).await.unwrap();
+		let memory = handle(&ds);
+		assert_eq!(
+			memory.0.storage_memory(),
+			StorageMemory {
+				block_cache_bytes: None,
+				block_cache_capacity: Some(16 * 1024 * 1024),
+				memtable_bytes: None,
+				memtable_capacity: Some(4 * 1024 * 1024),
+			}
+		);
+		for key in [b"a", b"b", b"c"] {
+			let tx = ds.transaction(TransactionType::Write).await.unwrap();
+			tx.set(Key::from(key.as_slice()), b"value".to_vec()).await.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let before = tables(&dir);
+
+		let kept = memory.0.release_storage_memory(false).await.unwrap();
+		assert_eq!(kept, StorageRelease::default(), "nothing is written out unless asked");
+		assert_eq!(tables(&dir), before);
+
+		let released = memory.0.release_storage_memory(true).await.unwrap();
+		assert!(released.memtable_flushed);
+		assert!(!released.block_cache_cleared, "SurrealKV has no public block cache clear");
+		assert!(tables(&dir) > before, "the memtable was written to a table");
+		let tx = ds.transaction(TransactionType::Read).await.unwrap();
+		for key in [b"a", b"b", b"c"] {
+			assert!(tx.get(Key::from(key.as_slice()), None).await.unwrap().is_some());
+		}
+		tx.cancel().await.unwrap();
+
+		Datastore::shutdown(&ds).await.unwrap();
+		let after_shutdown = memory.0.release_storage_memory(true).await.unwrap();
+		assert_eq!(after_shutdown, StorageRelease::default(), "a closing store releases nothing");
 		drop(ds);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
