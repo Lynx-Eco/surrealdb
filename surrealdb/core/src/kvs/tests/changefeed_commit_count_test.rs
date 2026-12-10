@@ -2,8 +2,9 @@
 //! ([`Datastore::changefeed_commits`]), which a reader of the feed waits on
 //! to read after each local commit instead of on a timer alone. It moves once a
 //! commit to a change-feed table has returned, and when a change-feed
-//! reservation leaves the in-flight set without such a commit, as an entry it
-//! held back below the in-flight floor may have become readable.
+//! reservation that a read of the in-flight floor saw leaves the set without
+//! such a commit, as an entry it held back below the floor may have become
+//! readable.
 
 use std::sync::Arc;
 use std::time::Duration;
