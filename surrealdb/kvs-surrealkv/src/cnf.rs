@@ -64,6 +64,11 @@ pub struct SurrealKvConfig {
 /// level compaction) and one for the interval flusher and the tasks of further trees.
 pub const DEFAULT_BACKGROUND_WORKERS: usize = 4;
 
+/// The most workers the background runtime is built with: a larger request is
+/// lowered to it, so a mistyped count cannot fail the runtime's build on the
+/// operating system's thread limit.
+pub const MAX_BACKGROUND_WORKERS: usize = 64;
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
@@ -213,6 +218,14 @@ impl Config for SurrealKvConfig {
 				"surrealkv_background_workers=0 is below the minimum of 1; using 1"
 			);
 			self.background_workers = 1;
+		}
+		if self.background_workers > MAX_BACKGROUND_WORKERS {
+			warn!(
+				target: "surrealdb::core::kvs::surrealkv",
+				"surrealkv_background_workers={} is above the maximum of {MAX_BACKGROUND_WORKERS}; using {MAX_BACKGROUND_WORKERS}",
+				self.background_workers
+			);
+			self.background_workers = MAX_BACKGROUND_WORKERS;
 		}
 
 		if map.has_key("datastore_sync") {
@@ -366,6 +379,12 @@ mod test {
 		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 1);
 		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "many");
 		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 4);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "100000");
+		assert_eq!(
+			map.load::<SurrealKvConfig>().background_workers,
+			super::MAX_BACKGROUND_WORKERS,
+			"an oversized count is lowered to the maximum"
+		);
 	}
 
 	#[test]

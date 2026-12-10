@@ -56,6 +56,10 @@ pub struct Builder {
 	/// The bytes the live-query delivery queues may hold before a commit that
 	/// publishes notifications waits; see [`Builder::with_live_query_queue_bytes`].
 	live_query_queue_bytes: Option<u64>,
+	/// Whether index builds' waits for their statements are quiet in this
+	/// process, set when the datastore is built; see
+	/// [`Builder::with_quiet_index_keepers`].
+	quiet_index_keepers: Option<bool>,
 	/// A host-provided source for `SHOW CHANGES`, consulted in place of the change-feed keyspace.
 	changefeed_source: Option<Arc<dyn ChangeFeedSource>>,
 	/// Public HTTP endpoint this datastore publishes for cross-node messaging
@@ -196,6 +200,7 @@ impl Builder {
 			notify_channel: None,
 			live_query_broker: None,
 			live_query_queue_bytes: None,
+			quiet_index_keepers: None,
 			changefeed_source: None,
 			http_endpoint: None,
 			id: None,
@@ -472,10 +477,11 @@ impl Builder {
 	/// no ownership heartbeat and is judged live here while it runs, and the
 	/// waits wake on their notify instead of polling every 100 ms. For an
 	/// embedding application whose process alone writes its store. The setting
-	/// is the process's, taken when the datastore is built; unset, builds wait
-	/// and heartbeat as they always have.
-	pub fn with_quiet_index_keepers(self, quiet: bool) -> Self {
-		crate::kvs::index::set_quiet_keepers(quiet);
+	/// is the process's, taken when the datastore is built (a builder dropped
+	/// unbuilt sets nothing); unset, builds wait and heartbeat as they always
+	/// have.
+	pub fn with_quiet_index_keepers(mut self, quiet: bool) -> Self {
+		self.quiet_index_keepers = Some(quiet);
 		self
 	}
 
@@ -805,6 +811,9 @@ impl Builder {
 
 		// A commit waiting for room on the queues stops waiting at shutdown.
 		let queue_bytes = self.live_query_queue_bytes;
+		if let Some(quiet) = self.quiet_index_keepers {
+			crate::kvs::index::set_quiet_keepers(quiet);
+		}
 		let live_query_broker = self
 			.live_query_broker
 			.map(|broker| OrderedBroker::bounded(broker, queue_bytes, shutdown.clone()));
