@@ -217,6 +217,7 @@ mod tests {
 			savepoints: RwLock::new(SavepointStack::default()),
 			sync: false,
 			shutting_down: Arc::new(AtomicBool::new(false)),
+			marks: Arc::clone(&ds.marks),
 		};
 		let rng = KeyRange::from(Key::from(b"k".as_slice())..Key::from(b"l".as_slice()));
 		let mut cursor = SurrealKvValsCursor::new(&tx, rng, Direction::Forward, None, 0);
