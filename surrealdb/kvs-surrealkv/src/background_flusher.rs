@@ -89,11 +89,16 @@ impl BackgroundFlusher {
 				let Some(db) = db.upgrade() else {
 					break;
 				};
-				// Flush and sync the WAL and the value log, off the runtime's workers
-				match affinitypool::spawn(move || db.flush_wal(true)).await {
+				// Flush and sync the WAL and the value log, off the runtime's workers. The task
+				// keeps its own reference until the sync returns, so that a tree whose datastore
+				// was dropped meanwhile is dropped here, on a runtime that can close it, and not
+				// on the pool's thread.
+				let syncing = Arc::clone(&db);
+				match affinitypool::spawn(move || syncing.flush_wal(true)).await {
 					Ok(()) => marks.synced(seen),
 					Err(err) => error!(target: TARGET, "Failed to flush WAL: {err}"),
 				}
+				drop(db);
 			}
 		});
 		Self {
