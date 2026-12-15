@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -5,10 +6,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use anyhow::{Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use common::EngineError;
-use common::time::sleep;
+use common::time::{sleep, timeout};
 use rand::Rng;
 use storekey::{BorrowDecode, BorrowReader, DecodeError, Encode, EncodeError, Writer};
 use surrealdb_catalog::TaskLease;
+use surrealdb_kvs::key::KVKeyDecode;
+use surrealdb_kvs::value::KVValue;
 use tokio_util::sync::CancellationToken;
 use tracing::trace;
 use uuid::Uuid;
@@ -16,7 +19,7 @@ use web_time::Instant;
 
 use crate::clock::{SystemWallClock, WallClock};
 use crate::factory::TransactionFactory;
-use crate::key::schema::TaskLeaseKey;
+use crate::key::schema::{TaskLeaseKey, TaskLeasePrefix};
 use crate::sequences::Sequences;
 use crate::{Error as KvsError, Transaction, TransactionType, storage_error};
 
@@ -604,6 +607,171 @@ impl LeaseHandler {
 			}
 		}
 	}
+}
+
+/// Maximum read-then-conditional-delete attempts when releasing a node's task
+/// leases on shutdown before giving up under sustained concurrent races.
+/// Exceeds the number of [`TaskLeaseType`] variants so even sequential peer
+/// takeovers of every expired lease converge.
+const MAX_RELEASE_ATTEMPTS: usize = 16;
+
+async fn await_release_step<T, Fut>(
+	deadline: Instant,
+	timeout_duration: std::time::Duration,
+	step: Fut,
+) -> Result<T>
+where
+	Fut: Future<Output = Result<T>>,
+{
+	let remaining = deadline
+		.checked_duration_since(Instant::now())
+		.filter(|d| !d.is_zero())
+		.ok_or_else(|| anyhow::Error::new(EngineError::QueryTimedout(timeout_duration)))?;
+	match timeout(remaining, step).await {
+		Ok(result) => result,
+		Err(_) => bail!(EngineError::QueryTimedout(timeout_duration)),
+	}
+}
+
+/// Awaits `step`, a step of `tx`, until `deadline`, and cancels `tx` before answering anything but
+/// its value. The step may be the commit of `tx`, so the cancel is bounded
+/// ([`Transaction::cancel_bounded`]): it waits for a commit already begun.
+async fn await_release_tx_step<T, Fut>(
+	tx: &Arc<Transaction>,
+	deadline: Instant,
+	timeout_duration: std::time::Duration,
+	step: Fut,
+) -> Result<T>
+where
+	Fut: Future<Output = Result<T>>,
+{
+	let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+	else {
+		tx.cancel_bounded().await;
+		bail!(EngineError::QueryTimedout(timeout_duration));
+	};
+	match timeout(remaining, step).await {
+		Ok(Ok(value)) => Ok(value),
+		Ok(Err(err)) => {
+			tx.cancel_bounded().await;
+			Err(err)
+		}
+		Err(_) => {
+			tx.cancel_bounded().await;
+			bail!(EngineError::QueryTimedout(timeout_duration))
+		}
+	}
+}
+
+/// Releases every task lease currently owned by `node`, answering how many were
+/// deleted.
+///
+/// Called during a clean datastore shutdown after maintenance tasks have been
+/// stopped and the node's write fence has closed, so neither a peer in a
+/// cluster nor the next process opening a local store waits out up to 2x the
+/// job's interval before running leased maintenance.
+///
+/// Scans `!tl` in a read transaction first so a node holding no leases opens no
+/// write transaction. Owned leases are deleted conditionally
+/// (`del_compare_key` against the exact `TaskLease` read) in a single write
+/// transaction marked exempt from the write fence, avoiding prefix-range read
+/// conflicts on `!tl` with peers renewing unrelated leases. A lease that
+/// expired and was taken over by another node between the read and the delete
+/// fails the compare; the transaction is cancelled and the remaining owned
+/// leases are re-read and retried within `timeout_duration`.
+pub async fn release_node_leases(
+	tf: &TransactionFactory,
+	sequences: &Sequences,
+	node: Uuid,
+	timeout_duration: std::time::Duration,
+) -> Result<usize> {
+	// A read-only store cannot acquire task leases and refuses non-bookkeeping writes.
+	if tf.is_read_only() {
+		return Ok(0);
+	}
+	let deadline = Instant::now() + timeout_duration;
+	let range = TaskLeasePrefix {}.range()?;
+
+	for _ in 0..MAX_RELEASE_ATTEMPTS {
+		let rtx = await_release_step(
+			deadline,
+			timeout_duration,
+			tf.transaction(TransactionType::Read, sequences.clone()),
+		)
+		.await?;
+		let entries = await_release_tx_step(
+			&rtx,
+			deadline,
+			timeout_duration,
+			rtx.scan_raw(range.clone(), u32::MAX, 0, None),
+		)
+		.await?;
+		rtx.cancel_bounded().await;
+
+		let mut owned = Vec::new();
+		for (raw_key, raw_val) in entries {
+			let Ok(key) = TaskLeaseKey::decode_key(&raw_key) else {
+				continue;
+			};
+			let Ok(lease) = <TaskLease as KVValue>::kv_decode_value(&raw_val, ()) else {
+				continue;
+			};
+			if lease.owner == node {
+				owned.push((key, lease));
+			}
+		}
+		if owned.is_empty() {
+			return Ok(0);
+		}
+
+		let wtx = await_release_step(
+			deadline,
+			timeout_duration,
+			tf.transaction(TransactionType::Write, sequences.clone()),
+		)
+		.await?;
+		// Shutdown already closed the write fence before releasing leases; this
+		// transaction only removes this node's own lease rows.
+		wtx.exempt_from_write_fence();
+
+		let mut retry = false;
+		for (key, expected) in &owned {
+			match await_release_tx_step(
+				&wtx,
+				deadline,
+				timeout_duration,
+				wtx.del_compare_key(key, Some(expected)),
+			)
+			.await
+			{
+				Ok(()) => {}
+				Err(err)
+					if crate::is_condition_not_met(&err)
+						|| crate::is_retryable_transaction_conflict(&err) =>
+				{
+					retry = true;
+					break;
+				}
+				Err(err) => return Err(err),
+			}
+		}
+		if retry {
+			continue;
+		}
+		match await_release_tx_step(&wtx, deadline, timeout_duration, wtx.commit()).await {
+			Ok(()) => return Ok(owned.len()),
+			Err(err)
+				if crate::is_condition_not_met(&err)
+					|| crate::is_retryable_transaction_conflict(&err) =>
+			{
+				continue;
+			}
+			Err(err) => return Err(err),
+		}
+	}
+	bail!(KvsError::TransactionConflict(
+		"could not release task leases after repeated concurrent modifications".to_string()
+	))
 }
 
 #[cfg(test)]
@@ -1301,5 +1469,372 @@ mod tests {
 				"and still the cancellation it was: {e:#}"
 			);
 		}
+	}
+
+	#[tokio::test]
+	async fn release_node_leases_deletes_only_the_nodes_own_leases() {
+		let (tf, sequences) = mem_factory().await;
+		let node_a = Uuid::from_u128(1);
+		let node_b = Uuid::from_u128(2);
+		let dur = Duration::from_secs(3600);
+
+		for task in [
+			TaskLeaseType::IndexCompaction,
+			TaskLeaseType::ChangeFeedCleanup,
+			TaskLeaseType::LiveQueryCleanup,
+		] {
+			let lh = LeaseHandler::new(sequences.clone(), node_a, tf.clone(), task, dur).unwrap();
+			assert!(lh.has_lease().await.unwrap());
+		}
+		for task in [TaskLeaseType::ReclaimTombstones, TaskLeaseType::EventProcessing] {
+			let lh = LeaseHandler::new(sequences.clone(), node_b, tf.clone(), task, dur).unwrap();
+			assert!(lh.has_lease().await.unwrap());
+		}
+
+		// Before release, node B cannot acquire node A's lease.
+		let lh_b_comp = LeaseHandler::new(
+			sequences.clone(),
+			node_b,
+			tf.clone(),
+			TaskLeaseType::IndexCompaction,
+			dur,
+		)
+		.unwrap();
+		assert!(!lh_b_comp.has_lease().await.unwrap());
+
+		let released = super::release_node_leases(&tf, &sequences, node_a, Duration::from_secs(10))
+			.await
+			.unwrap();
+		assert_eq!(released, 3, "every lease owned by node A is deleted");
+
+		// Node B can immediately acquire node A's former leases, and keeps its own.
+		assert!(lh_b_comp.has_lease().await.unwrap());
+		for task in [TaskLeaseType::ChangeFeedCleanup, TaskLeaseType::LiveQueryCleanup] {
+			let lh = LeaseHandler::new(sequences.clone(), node_a, tf.clone(), task, dur).unwrap();
+			assert!(lh.read_lease(Utc::now()).await.unwrap().is_none());
+		}
+		for task in [TaskLeaseType::ReclaimTombstones, TaskLeaseType::EventProcessing] {
+			let lh = LeaseHandler::new(sequences.clone(), node_b, tf.clone(), task, dur).unwrap();
+			let (lease, _) = lh.read_lease(Utc::now()).await.unwrap().unwrap();
+			assert_eq!(lease.owner, node_b, "peer lease {task:?} must stay untouched");
+		}
+
+		// Releasing again is a no-op.
+		let again = super::release_node_leases(&tf, &sequences, node_a, Duration::from_secs(10))
+			.await
+			.unwrap();
+		assert_eq!(again, 0);
+	}
+
+	#[tokio::test]
+	async fn release_node_leases_skips_write_transactions_when_node_holds_no_leases() {
+		use std::sync::atomic::AtomicUsize;
+
+		use surrealdb_kvs::api::{BoxFut, Transactable};
+		use surrealdb_kvs::{Metrics, Result as KvsResult, TransactionType as KvsTxType};
+
+		struct CountingBuilder {
+			inner: Box<dyn TransactionBuilder>,
+			writes: Arc<AtomicUsize>,
+		}
+
+		impl TransactionBuilder for CountingBuilder {
+			fn name(&self) -> &'static str {
+				self.inner.name()
+			}
+			fn new_transaction(
+				&self,
+				write: KvsTxType,
+			) -> BoxFut<'_, KvsResult<(Box<dyn Transactable>, bool)>> {
+				if matches!(write, KvsTxType::Write) {
+					self.writes.fetch_add(1, Ordering::AcqRel);
+				}
+				self.inner.new_transaction(write)
+			}
+			fn shutdown(&self) -> BoxFut<'_, KvsResult<()>> {
+				self.inner.shutdown()
+			}
+			fn register_metrics(&self) -> Option<Metrics> {
+				self.inner.register_metrics()
+			}
+			fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+				self.inner.collect_u64_metric(metric)
+			}
+		}
+
+		let inner = surrealdb_kvs_any::Backends::community()
+			.new_transaction_builder("mem://", Default::default(), ConfigMap::default())
+			.await
+			.unwrap();
+		let writes = Arc::new(AtomicUsize::new(0));
+		let builder: Box<dyn TransactionBuilder> = Box::new(CountingBuilder {
+			inner,
+			writes: Arc::clone(&writes),
+		});
+		let triggers = Arc::new(crate::triggers::CommitTriggers::new());
+		let tf = TransactionFactory::new(triggers, builder, Arc::new(Default::default()));
+		let sequences = Sequences::new(tf.clone(), Uuid::new_v4());
+		let node_a = Uuid::from_u128(1);
+		let node_b = Uuid::from_u128(2);
+
+		// Empty store: zero writes.
+		assert_eq!(
+			super::release_node_leases(&tf, &sequences, node_a, Duration::from_secs(10))
+				.await
+				.unwrap(),
+			0
+		);
+		assert_eq!(writes.load(Ordering::Acquire), 0);
+
+		// Store holding only node B's lease: still zero writes when releasing node A.
+		let lh_b = LeaseHandler::new(
+			sequences.clone(),
+			node_b,
+			tf.clone(),
+			TaskLeaseType::IndexCompaction,
+			Duration::from_secs(60),
+		)
+		.unwrap();
+		assert!(lh_b.has_lease().await.unwrap());
+		let writes_before = writes.load(Ordering::Acquire);
+
+		assert_eq!(
+			super::release_node_leases(&tf, &sequences, node_a, Duration::from_secs(10))
+				.await
+				.unwrap(),
+			0
+		);
+		assert_eq!(writes.load(Ordering::Acquire), writes_before);
+	}
+
+	#[tokio::test]
+	async fn release_node_leases_skips_read_only_store() {
+		let (tf, sequences) = mem_factory().await;
+		let node_a = Uuid::from_u128(1);
+		let lh = LeaseHandler::new(
+			sequences.clone(),
+			node_a,
+			tf.clone(),
+			TaskLeaseType::IndexCompaction,
+			Duration::from_secs(60),
+		)
+		.unwrap();
+		assert!(lh.has_lease().await.unwrap());
+
+		tf.set_read_only("unsupported-feature".to_string());
+		let released = super::release_node_leases(&tf, &sequences, node_a, Duration::from_secs(10))
+			.await
+			.unwrap();
+		assert_eq!(released, 0);
+
+		let (lease, _) = lh.read_lease(Utc::now()).await.unwrap().unwrap();
+		assert_eq!(lease.owner, node_a, "read-only release must not touch stored leases");
+	}
+
+	#[tokio::test]
+	async fn release_node_leases_preserves_peer_takeover_and_retries_remaining_leases() {
+		use std::sync::atomic::AtomicBool;
+
+		use surrealdb_kvs::api::{BoxFut, Transactable};
+		use surrealdb_kvs::{Metrics, Result as KvsResult, TransactionType as KvsTxType};
+
+		type Hook = Box<
+			dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send,
+		>;
+
+		struct InterceptingBuilder {
+			inner: Box<dyn TransactionBuilder>,
+			armed: Arc<AtomicBool>,
+			on_write: Arc<std::sync::Mutex<Option<Hook>>>,
+		}
+
+		impl TransactionBuilder for InterceptingBuilder {
+			fn name(&self) -> &'static str {
+				self.inner.name()
+			}
+			fn new_transaction(
+				&self,
+				write: KvsTxType,
+			) -> BoxFut<'_, KvsResult<(Box<dyn Transactable>, bool)>> {
+				Box::pin(async move {
+					let hook = if matches!(write, KvsTxType::Write)
+						&& self.armed.swap(false, Ordering::AcqRel)
+					{
+						self.on_write.lock().unwrap().take()
+					} else {
+						None
+					};
+					if let Some(hook) = hook {
+						hook().await;
+					}
+					self.inner.new_transaction(write).await
+				})
+			}
+			fn shutdown(&self) -> BoxFut<'_, KvsResult<()>> {
+				self.inner.shutdown()
+			}
+			fn register_metrics(&self) -> Option<Metrics> {
+				self.inner.register_metrics()
+			}
+			fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+				self.inner.collect_u64_metric(metric)
+			}
+		}
+
+		let inner = surrealdb_kvs_any::Backends::community()
+			.new_transaction_builder("mem://", Default::default(), ConfigMap::default())
+			.await
+			.unwrap();
+		let armed = Arc::new(AtomicBool::new(false));
+		let on_write: Arc<std::sync::Mutex<Option<Hook>>> = Arc::new(std::sync::Mutex::new(None));
+		let builder: Box<dyn TransactionBuilder> = Box::new(InterceptingBuilder {
+			inner,
+			armed: Arc::clone(&armed),
+			on_write: Arc::clone(&on_write),
+		});
+		let triggers = Arc::new(crate::triggers::CommitTriggers::new());
+		let tf = TransactionFactory::new(triggers, builder, Arc::new(Default::default()));
+		let sequences = Sequences::new(tf.clone(), Uuid::new_v4());
+		let clock = Arc::new(ManualClock::new(Utc::now()));
+		let node_a = Uuid::from_u128(1);
+		let node_b = Uuid::from_u128(2);
+
+		// Node A holds an expired IndexCompaction lease and a valid ChangeFeedCleanup lease.
+		let lh_a_comp = LeaseHandler::new(
+			sequences.clone(),
+			node_a,
+			tf.clone(),
+			TaskLeaseType::IndexCompaction,
+			Duration::from_secs(10),
+		)
+		.unwrap()
+		.with_clock(Arc::clone(&clock) as Arc<dyn WallClock>);
+		assert!(lh_a_comp.check_lease().await.unwrap());
+		clock.advance(chrono::Duration::seconds(11));
+
+		let lh_a_cf = LeaseHandler::new(
+			sequences.clone(),
+			node_a,
+			tf.clone(),
+			TaskLeaseType::ChangeFeedCleanup,
+			Duration::from_secs(3600),
+		)
+		.unwrap()
+		.with_clock(Arc::clone(&clock) as Arc<dyn WallClock>);
+		assert!(lh_a_cf.check_lease().await.unwrap());
+
+		// Right after release_node_leases scans `!tl` and opens its first write
+		// transaction, node B takes over the expired IndexCompaction lease.
+		let lh_b_comp = LeaseHandler::new(
+			sequences.clone(),
+			node_b,
+			tf.clone(),
+			TaskLeaseType::IndexCompaction,
+			Duration::from_secs(3600),
+		)
+		.unwrap()
+		.with_clock(Arc::clone(&clock) as Arc<dyn WallClock>);
+		let lh_b_hook = lh_b_comp.clone();
+		*on_write.lock().unwrap() = Some(Box::new(move || {
+			Box::pin(async move {
+				assert!(lh_b_hook.check_lease().await.unwrap(), "peer B takes over expired lease");
+			})
+		}));
+		armed.store(true, Ordering::Release);
+
+		let released = super::release_node_leases(&tf, &sequences, node_a, Duration::from_secs(10))
+			.await
+			.unwrap();
+		assert_eq!(released, 1, "retries and deletes only the still-owned ChangeFeedCleanup lease");
+
+		let (comp_lease, _) = lh_b_comp.read_lease(clock.now()).await.unwrap().unwrap();
+		assert_eq!(comp_lease.owner, node_b, "peer B's newly acquired lease must survive");
+		assert!(
+			lh_a_cf.read_lease(clock.now()).await.unwrap().is_none(),
+			"node A's remaining ChangeFeedCleanup lease must be deleted"
+		);
+	}
+
+	#[tokio::test]
+	async fn release_node_leases_succeeds_on_shared_store_after_write_fence_closes() {
+		let (tf, sequences) = mem_factory().await;
+		tf.triggers().assume_shared_store();
+		let node_a = Uuid::from_u128(1);
+
+		let lh = LeaseHandler::new(
+			sequences.clone(),
+			node_a,
+			tf.clone(),
+			TaskLeaseType::IndexCompaction,
+			Duration::from_secs(3600),
+		)
+		.unwrap();
+		assert!(lh.has_lease().await.unwrap());
+
+		tf.write_fence().close();
+		// Confirm a regular write is refused by the closed fence on this shared store.
+		let regular =
+			tf.transaction(crate::TransactionType::Write, sequences.clone()).await.unwrap();
+		regular.set_key(&crate::key::schema::WriteBarrierKey {}, &1).await.unwrap();
+		let refused = regular.commit().await.expect_err("closed fence refuses non-exempt writes");
+		assert!(crate::is_retryable_transaction_conflict(&refused), "{refused}");
+
+		let released = super::release_node_leases(&tf, &sequences, node_a, Duration::from_secs(10))
+			.await
+			.unwrap();
+		assert_eq!(released, 1);
+		assert!(lh.read_lease(Utc::now()).await.unwrap().is_none());
+	}
+
+	#[tokio::test]
+	async fn release_node_leases_times_out_when_backend_stalls() {
+		use surrealdb_kvs::api::{BoxFut, Transactable};
+		use surrealdb_kvs::{Metrics, Result as KvsResult, TransactionType as KvsTxType};
+
+		struct StallingBuilder;
+
+		impl TransactionBuilder for StallingBuilder {
+			fn name(&self) -> &'static str {
+				"stalling"
+			}
+			fn new_transaction(
+				&self,
+				_write: KvsTxType,
+			) -> BoxFut<'_, KvsResult<(Box<dyn Transactable>, bool)>> {
+				Box::pin(std::future::pending())
+			}
+			fn shutdown(&self) -> BoxFut<'_, KvsResult<()>> {
+				Box::pin(async { Ok(()) })
+			}
+			fn register_metrics(&self) -> Option<Metrics> {
+				None
+			}
+			fn collect_u64_metric(&self, _metric: &str) -> Option<u64> {
+				None
+			}
+		}
+
+		let triggers = Arc::new(crate::triggers::CommitTriggers::new());
+		let tf = TransactionFactory::new(
+			triggers,
+			Box::new(StallingBuilder),
+			Arc::new(Default::default()),
+		);
+		let sequences = Sequences::new(tf.clone(), Uuid::new_v4());
+		let err = super::release_node_leases(
+			&tf,
+			&sequences,
+			Uuid::from_u128(1),
+			Duration::from_millis(20),
+		)
+		.await
+		.expect_err("stalled backend must time out");
+		assert!(
+			matches!(
+				err.downcast_ref::<common::EngineError>(),
+				Some(common::EngineError::QueryTimedout(_))
+			),
+			"expected QueryTimedout, got {err:#}"
+		);
 	}
 }

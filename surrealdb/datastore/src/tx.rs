@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::Utc;
 use common::EngineError;
-use common::time::sleep;
+use common::time::{sleep, timeout};
 use roaring::RoaringTreemap;
 use surrealdb_catalog::node::{Node, NodeRelease, Timestamp};
 use surrealdb_catalog::providers::{
@@ -709,6 +709,10 @@ const CLOSE_AWAITED: u64 = 1 << 59;
 /// The bits of [`Transaction::running_writers`] that count the statements that may write running
 /// in the transaction.
 const WRITERS: u64 = CLOSE_AWAITED - 1;
+
+/// How long [`Transaction::cancel_bounded`] waits for the transaction to end. A cancel does local
+/// work and is done well within it; one that is not waits for a store that does not answer.
+const CANCEL_WAIT: Duration = Duration::from_secs(1);
 
 /// One count of [`Transaction::running_writers`], held from [`Transaction::arm_writer_held`] and
 /// released when dropped ([`Transaction::disarm_writer`]).
@@ -3965,6 +3969,41 @@ impl Transaction {
 			Close::Begun => return self.close_begun().await,
 		}
 		CloseRun::inline(Arc::clone(self), self.cancel_run()).await
+	}
+
+	/// Cancels this transaction, waiting for that no longer than [`CANCEL_WAIT`].
+	///
+	/// For a caller with a bound of its own that has run out or is about to return. A cancel
+	/// that finds a commit or cancel already begun waits for that one to end, which for a store
+	/// that does not answer is never: once the datastore has begun finishing the closes it keeps
+	/// ([`TransactionFactory::finish_parked_closes`]), as it has when a shutdown archives its
+	/// node and releases its task leases, a commit its caller stopped waiting for is kept and
+	/// nothing runs it, so the wait would be for ever, with the shutdown's lock held.
+	///
+	/// Giving up the wait drops nothing part-way: a cancel begun here is handed on like any other
+	/// whose caller stopped waiting ([`CloseRun`]), and one begun elsewhere stays with its holder.
+	/// What a shutdown leaves unfinished is dropped once the storage backend has closed
+	/// ([`TransactionFactory::shutdown`]).
+	///
+	/// [`TransactionFactory::finish_parked_closes`]: crate::factory::TransactionFactory::finish_parked_closes
+	/// [`TransactionFactory::shutdown`]: crate::factory::TransactionFactory::shutdown
+	pub async fn cancel_bounded(self: &Arc<Self>) {
+		match timeout(CANCEL_WAIT, self.cancel()).await {
+			Ok(Ok(())) => {}
+			Ok(Err(err)) => {
+				tracing::debug!(
+					target: "surrealdb::core::kvs::tx",
+					"a transaction could not be cancelled: {err}"
+				);
+			}
+			Err(_) => {
+				tracing::warn!(
+					target: "surrealdb::core::kvs::tx",
+					"a transaction's commit or cancel did not end within {CANCEL_WAIT:?}; \
+					 continuing without waiting for it"
+				);
+			}
+		}
 	}
 
 	/// The cancel of a transaction whose close has begun, boxed to be run by whichever holder has
@@ -21424,6 +21463,69 @@ mod close_fence_tests {
 			assert_eq!(registered.commit.counts(), (1, 1), "{close:?}");
 			assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]), "{close:?}");
 		}
+	}
+
+	/// A store that stops answering while a shutdown releases the node's task leases: the
+	/// commit's bound runs out after the datastore has finished its kept closes, so the commit is
+	/// kept and nothing runs it. The release still answers that it timed out, soon after its
+	/// bound, and the kept commit is dropped once the backend has closed.
+	#[tokio::test]
+	async fn a_lease_release_ends_when_its_commit_stalls_after_the_finishing() {
+		use crate::tasklease::{LeaseHandler, TaskLeaseType, release_node_leases};
+
+		let (tf, sq, gates) = gated_factory().await;
+		let node = uuid::Uuid::from_u128(1);
+		let lease = LeaseHandler::new(
+			sq.clone(),
+			node,
+			tf.clone(),
+			TaskLeaseType::IndexCompaction,
+			Duration::from_secs(60),
+		)
+		.unwrap();
+		assert!(lease.has_lease().await.unwrap());
+		tf.finish_parked_closes().await;
+		gates.commit.hold(0);
+		let released = tokio::time::timeout(
+			Duration::from_secs(20),
+			release_node_leases(&tf, &sq, node, Duration::from_millis(50)),
+		)
+		.await
+		.expect("the release waits for ever for the commit it stopped waiting for")
+		.expect_err("the commit never answered");
+		assert!(
+			matches!(
+				released.downcast_ref::<common::EngineError>(),
+				Some(common::EngineError::QueryTimedout(_))
+			),
+			"{released:#}"
+		);
+		assert_eq!(gates.commit.held.load(Ordering::SeqCst), 1, "the commit reached the store");
+		assert!(tf.triggers().parked_closes.parked.load(Ordering::SeqCst), "the commit is kept");
+		tf.shutdown().await.unwrap();
+		assert!(!tf.triggers().parked_closes.parked.load(Ordering::SeqCst), "and then dropped");
+	}
+
+	/// A bounded cancel of an open transaction cancels it, and one that finds a commit under way
+	/// leaves that commit to run to its end.
+	#[tokio::test]
+	async fn a_bounded_cancel_leaves_a_commit_under_way_to_end() {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.cancel_bounded().await;
+		assert!(tx.closed());
+
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		gates.commit.hold(0);
+		drop_at(tx.commit(), gates.commit.reached()).await;
+		tokio::time::timeout(Duration::from_secs(20), tx.cancel_bounded())
+			.await
+			.expect("the cancel is not bounded");
+		assert!(!tx.closed(), "the commit is still under way");
+		gates.commit.open();
+		ended(&tx).await;
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]));
 	}
 
 	/// A finishing that begins while a caller has taken a kept close out of the queue but not yet

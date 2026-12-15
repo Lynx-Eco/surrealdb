@@ -108,6 +108,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
+use common::time::Instant;
 use surrealdb_catalog::IndexId;
 use surrealdb_datastore::close::{ActionScope, CommitAction, RollbackAction};
 use surrealdb_datastore::triggers::{ABANDONED_COMMIT_SETTLE, DefinitionHold, FencedTable};
@@ -124,6 +125,7 @@ use crate::key::schema::{
 };
 use crate::key::{KVKeyDecode, Key, TypedRange};
 use crate::kvs::clock::SystemClock;
+use crate::kvs::ds::{NODE_DELETE_TIMEOUT, await_node_tx_step};
 use crate::kvs::sequences::Sequences;
 use crate::kvs::{
 	Datastore, Direction, Transaction, TransactionFactory, TransactionType,
@@ -988,7 +990,15 @@ impl Datastore {
 			)
 			.await
 		);
-		tx.commit().await
+		// Bounded, as the steps of the shutdown that follow are.
+		await_node_tx_step(
+			&tx,
+			Instant::now() + NODE_DELETE_TIMEOUT,
+			NODE_DELETE_TIMEOUT,
+			None,
+			tx.commit(),
+		)
+		.await
 	}
 
 	/// Answer the newest write barrier, if this node has not, or record an answer again where this

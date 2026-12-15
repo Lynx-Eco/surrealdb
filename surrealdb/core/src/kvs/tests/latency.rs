@@ -226,6 +226,8 @@ pub(super) struct LatencyStats {
 	/// Whether the wrapped transactions answer that their backend does not detect
 	/// write-write overlap on a blind write, whatever it does.
 	blind_off: AtomicBool,
+	/// Whether the store has stopped answering the commit of a writable transaction.
+	commits_stall: AtomicBool,
 	trace: Mutex<Vec<TraceEntry>>,
 }
 
@@ -252,6 +254,7 @@ impl LatencyStats {
 			lsm: AtomicBool::new(false),
 			tracing: AtomicBool::new(false),
 			blind_off: AtomicBool::new(false),
+			commits_stall: AtomicBool::new(false),
 			trace: Mutex::new(Vec::new()),
 		})
 	}
@@ -319,6 +322,19 @@ impl LatencyStats {
 	/// [`Transactable::blind_write_conflicts`], as a backend without the capability does.
 	pub(super) fn force_blind_write_conflicts_off(&self, off: bool) {
 		self.blind_off.store(off, Ordering::SeqCst);
+	}
+
+	/// Stop answering the commit of every writable transaction: one sent from here on is never
+	/// answered, whether or not the measurement window is open.
+	pub(super) fn stall_commits(&self) {
+		self.commits_stall.store(true, Ordering::SeqCst);
+	}
+
+	/// Never returns once the store has stopped answering commits.
+	async fn commit_answered(&self) {
+		if self.commits_stall.load(Ordering::SeqCst) {
+			std::future::pending::<()>().await;
+		}
 	}
 
 	fn count_view(&self) {
@@ -592,6 +608,7 @@ impl Transactable for LatencyTx {
 					if self.stats.enabled.load(Ordering::SeqCst) {
 						self.stats.synced_commits.fetch_add(1, Ordering::SeqCst);
 					}
+					self.stats.commit_answered().await;
 					self.stats.round(Class::Commit, b"", self.inner.commit(), |_| None).await
 				}
 				false => self.inner.commit().await,
@@ -603,6 +620,7 @@ impl Transactable for LatencyTx {
 		Box::pin(async move {
 			match self.inner.writeable() {
 				true => {
+					self.stats.commit_answered().await;
 					self.stats
 						.round(Class::Commit, b"", self.inner.commit_unsynced(), |_| None)
 						.await

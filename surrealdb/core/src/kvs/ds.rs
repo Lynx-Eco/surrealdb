@@ -225,7 +225,7 @@ enum NodeCheck {
 	Skip,
 }
 
-const NODE_DELETE_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const NODE_DELETE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many transactions a durable RPC session create or delete spends before
 /// a conflicting concurrent writer is reported as an error.
@@ -476,7 +476,10 @@ where
 	}
 }
 
-async fn await_node_tx_step<T, Fut>(
+/// Awaits `step`, a step of `txn`, until `deadline` or until `canceller` is cancelled, and cancels
+/// `txn` before answering anything but its value. The step may be the commit of `txn`, so the
+/// cancel is bounded ([`Transaction::cancel_bounded`]): it waits for a commit already begun.
+pub(crate) async fn await_node_tx_step<T, Fut>(
 	txn: &Arc<Transaction>,
 	deadline: Instant,
 	timeout_duration: Duration,
@@ -490,7 +493,7 @@ where
 		tokio::select! {
 			biased;
 			_ = canceller.cancelled() => {
-				let _ = txn.cancel().await;
+				txn.cancel_bounded().await;
 				bail!(EngineError::QueryCancelled);
 			}
 			result = timeout_at(deadline, step) => result,
@@ -502,11 +505,11 @@ where
 	match result {
 		Ok(Ok(value)) => Ok(value),
 		Ok(Err(e)) => {
-			let _ = txn.cancel().await;
+			txn.cancel_bounded().await;
 			Err(e)
 		}
 		Err(_) => {
-			let _ = txn.cancel().await;
+			txn.cancel_bounded().await;
 			bail!(EngineError::QueryTimedout(timeout_duration))
 		}
 	}
@@ -4391,7 +4394,18 @@ impl Datastore {
 		// while commits are still accepted, so that scan continues it on its
 		// next pass rather than once the lease runs out: until then a write to
 		// a table whose build stopped in `Closing` would wait for it.
-		self.index_builder.lapse_local_build_leases().await;
+		// Bounded: a store that does not answer the lapse's commit answers no
+		// commit of the steps below either.
+		if timeout(MAINTENANCE_SHUTDOWN_TIMEOUT, self.index_builder.lapse_local_build_leases())
+			.await
+			.is_err()
+		{
+			warn!(
+				target: TARGET,
+				"The leases of this node's index builds were not lapsed within {MAINTENANCE_SHUTDOWN_TIMEOUT:?}; \
+				 the builds resume once they run out"
+			);
+		}
 		// The commits and cancels whose callers stopped waiting, those kept for want of a task
 		// and those a task is running, are finished while writes are still admitted, as their
 		// commit and rollback actions may write. Bounded, as those actions may run user-defined
@@ -4446,6 +4460,20 @@ impl Datastore {
 		);
 		if let Err(err) = self.hand_back_event_queues_if_last_upgraded().await {
 			warn!(target: TARGET, "Could not hand back per-node event queues on shutdown: {err}");
+		}
+		// Release any task leases this node still owns before closing the
+		// storage engine, so a peer in a cluster or the next process opening a
+		// local store does not wait out up to 2x interval before running leased
+		// maintenance.
+		if let Err(err) = crate::kvs::tasklease::release_node_leases(
+			&self.transaction_factory,
+			&self.sequences,
+			self.id,
+			NODE_DELETE_TIMEOUT,
+		)
+		.await
+		{
+			warn!(target: TARGET, "Could not release task leases on shutdown: {err}");
 		}
 		// Run any storage engine shutdown tasks
 		self.transaction_factory.shutdown().await
@@ -5250,7 +5278,7 @@ impl Datastore {
 			.await?;
 		let Some(val) = val else {
 			// Nothing to archive; see `delete_node`.
-			let _ = txn.cancel().await;
+			txn.cancel_bounded().await;
 			return Ok(());
 		};
 		let node = val.as_ref().archive();
@@ -11112,7 +11140,16 @@ impl Datastore {
 					catch!(txn, txn.put_key(&legacy, &record).await);
 					catch!(txn, txn.del(Key::from(k.as_slice())).await);
 				}
-				catch!(txn, txn.commit().await);
+				// Bounded for each batch, not for the queue: a long hand-back goes on while
+				// the store answers, and one it stops answering does not hold the shutdown.
+				await_node_tx_step(
+					&txn,
+					Instant::now() + NODE_DELETE_TIMEOUT,
+					NODE_DELETE_TIMEOUT,
+					None,
+					txn.commit(),
+				)
+				.await?;
 				if !full {
 					break;
 				}
@@ -24935,6 +24972,197 @@ pub(crate) mod test {
 		.map_err(|_| anyhow::anyhow!("concurrent shutdown deadlocked"))?;
 		first?;
 		second?;
+		Ok(())
+	}
+
+	/// A clean shutdown releases every task lease this node owns even on a
+	/// shared store whose write fence has already closed, while leaving leases
+	/// owned by peers intact, so surviving peers take over immediately instead
+	/// of waiting out up to 2x interval.
+	#[test_log::test(tokio::test)]
+	async fn clean_shutdown_releases_task_leases_for_shared_store_peer() -> Result<()> {
+		let ds_a =
+			Datastore::builder().without_maintenance_tasks().build_with_path("memory").await?;
+		let ds_b = ds_a.fork_for_test_as_another_process(Uuid::new_v4());
+		ds_a.insert_node().await?;
+		ds_b.insert_node().await?;
+
+		let lease_dur = Duration::from_secs(7200);
+		assert!(
+			ds_b.lease_handler(TaskLeaseType::IndexCompaction, lease_dur, None)?
+				.has_lease()
+				.await?
+		);
+		assert!(
+			ds_b.lease_handler(TaskLeaseType::ChangeFeedCleanup, lease_dur, None)?
+				.has_lease()
+				.await?
+		);
+		assert!(
+			ds_a.lease_handler(TaskLeaseType::ReclaimTombstones, lease_dur, None)?
+				.has_lease()
+				.await?
+		);
+
+		// While ds_b is running, ds_a cannot take ds_b's leases.
+		assert!(
+			!ds_a
+				.lease_handler(TaskLeaseType::IndexCompaction, lease_dur, None)?
+				.has_lease()
+				.await?
+		);
+
+		// Clean shutdown closes ds_b's write fence, archives ds_b, and releases
+		// ds_b's task leases.
+		ds_b.shutdown().await?;
+
+		assert!(
+			ds_a.lease_handler(TaskLeaseType::IndexCompaction, lease_dur, None)?
+				.has_lease()
+				.await?,
+			"peer must acquire IndexCompaction immediately after clean shutdown"
+		);
+		assert!(
+			ds_a.lease_handler(TaskLeaseType::ChangeFeedCleanup, lease_dur, None)?
+				.has_lease()
+				.await?,
+			"peer must acquire ChangeFeedCleanup immediately after clean shutdown"
+		);
+
+		// ds_a's own lease was not touched by ds_b's shutdown.
+		let txn = ds_a.transaction(Read).await?;
+		let reclaim = txn
+			.get_key(
+				&TaskLeaseKey {
+					task_id: TaskLeaseType::ReclaimTombstones,
+				},
+				None,
+			)
+			.await?;
+		txn.cancel().await?;
+		assert_eq!(reclaim.map(|l| l.owner), Some(ds_a.id()));
+		Ok(())
+	}
+
+	/// Shutting down a store opened read-only succeeds without attempting to
+	/// delete stored task leases.
+	#[test_log::test(tokio::test)]
+	async fn clean_shutdown_on_read_only_store_succeeds_without_touching_leases() -> Result<()> {
+		let ds = Datastore::builder().without_maintenance_tasks().build_with_path("memory").await?;
+		assert!(
+			ds.lease_handler(TaskLeaseType::IndexCompaction, Duration::from_secs(3600), None)?
+				.has_lease()
+				.await?
+		);
+		let inspect = ds.fork_for_test_with_node_id(Uuid::new_v4());
+		ds.open_read_only("future-feature".to_string());
+		ds.shutdown().await?;
+
+		let txn = inspect.transaction(Read).await?;
+		let lease = txn
+			.get_key(
+				&TaskLeaseKey {
+					task_id: TaskLeaseType::IndexCompaction,
+				},
+				None,
+			)
+			.await?;
+		txn.cancel().await?;
+		assert_eq!(lease.map(|l| l.owner), Some(ds.id()));
+		Ok(())
+	}
+
+	/// Reopening a persistent SurrealKV store after a clean shutdown gets a
+	/// new random node id and runs index compaction immediately instead of
+	/// waiting out the previous process's 2x-interval (2 h) lease.
+	#[cfg(feature = "kv-surrealkv")]
+	#[test_log::test(tokio::test)]
+	async fn clean_shutdown_releases_task_leases_across_surrealkv_restart() -> Result<()> {
+		let dir = temp_dir::TempDir::new()?;
+		let path = format!("surrealkv://{}", dir.path().to_string_lossy());
+		let session = Session::owner().with_ns("test").with_db("test");
+		let compaction_interval = Duration::from_secs(3600);
+
+		let ds1 = Arc::new(
+			Datastore::builder().without_maintenance_tasks().build_with_path(&path).await?,
+		);
+		let ds1_id = ds1.id();
+		execute_all(
+			&ds1,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE ANALYZER simple TOKENIZERS blank FILTERS lowercase;
+			 DEFINE TABLE doc SCHEMALESS;
+			 DEFINE INDEX ft_idx ON doc FIELDS text FULLTEXT ANALYZER simple BM25;
+			 CREATE doc:1 SET text = 'hello world';",
+		)
+		.await?;
+
+		let (batches1, errors1) = Datastore::index_compaction(
+			Arc::clone(&ds1),
+			compaction_interval,
+			CancellationToken::new(),
+		)
+		.await?;
+		assert!(batches1 >= 1, "first process must compact queued fulltext entries");
+		assert_eq!(errors1, 0);
+
+		// Confirm ds1 holds a 2-hour IndexCompaction lease, then queue more work
+		// that will wait for the restarted process.
+		{
+			let txn = ds1.transaction(Read).await?;
+			let lease = txn
+				.get_key(
+					&TaskLeaseKey {
+						task_id: TaskLeaseType::IndexCompaction,
+					},
+					None,
+				)
+				.await?;
+			txn.cancel().await?;
+			assert_eq!(lease.map(|l| l.owner), Some(ds1_id));
+		}
+		execute_all(&ds1, &session, "CREATE doc:2 SET text = 'after restart';").await?;
+
+		ds1.shutdown().await?;
+		drop(ds1);
+
+		// Reopen on the same directory: gets a fresh random node id.
+		let ds2 = Arc::new(
+			Datastore::builder().without_maintenance_tasks().build_with_path(&path).await?,
+		);
+		assert_ne!(ds2.id(), ds1_id, "restarted datastore has a new random node id");
+
+		let (batches2, errors2) = Datastore::index_compaction(
+			Arc::clone(&ds2),
+			compaction_interval,
+			CancellationToken::new(),
+		)
+		.await?;
+		assert!(
+			batches2 >= 1,
+			"restarted process must compact immediately rather than waiting out the 2 h lease"
+		);
+		assert_eq!(errors2, 0);
+
+		let remaining = {
+			let txn = ds2.transaction(Read).await?;
+			let keys = txn.keys(IndexCompactionPrefix {}.range()?, u32::MAX, 0, None).await?;
+			let lease = txn
+				.get_key(
+					&TaskLeaseKey {
+						task_id: TaskLeaseType::IndexCompaction,
+					},
+					None,
+				)
+				.await?;
+			txn.cancel().await?;
+			assert_eq!(lease.map(|l| l.owner), Some(ds2.id()));
+			keys
+		};
+		assert!(remaining.is_empty(), "compaction queue must be drained after restart");
+
+		ds2.shutdown().await?;
 		Ok(())
 	}
 

@@ -92,6 +92,8 @@ mod select_for_update_test;
 #[cfg(all(feature = "search", feature = "kv-mem"))]
 mod shared_store_materialise_test;
 #[cfg(feature = "kv-mem")]
+mod shutdown_stall_test;
+#[cfg(feature = "kv-mem")]
 mod stale_read_test;
 #[cfg(feature = "kv-mem")]
 mod table_migration_resilience_test;
