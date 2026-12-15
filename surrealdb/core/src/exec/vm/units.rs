@@ -472,6 +472,27 @@ impl ContextDeps {
 	}
 }
 
+fn stored_expr_has_param(text: &crate::catalog::ExprText) -> bool {
+	text.as_str().as_bytes().contains(&b'$')
+}
+
+fn stored_perm_has_param(perm: &crate::catalog::StoredPermission) -> bool {
+	matches!(perm, crate::catalog::StoredPermission::Specific(text) if stored_expr_has_param(text))
+}
+
+/// Whether a stored field may hold a clause [`table_names`] reads a name from: a clause or
+/// permission whose text has a `$`, or a `REFERENCE` clause, which is walked whole.
+fn stored_field_has_param_candidate(field: &crate::catalog::StoredFieldDefinition) -> bool {
+	field.value.as_ref().is_some_and(stored_expr_has_param)
+		|| field.assert.as_ref().is_some_and(stored_expr_has_param)
+		|| field.computed.as_ref().is_some_and(stored_expr_has_param)
+		|| field.default.expression().is_some_and(stored_expr_has_param)
+		|| stored_perm_has_param(&field.select_permission)
+		|| stored_perm_has_param(&field.create_permission)
+		|| stored_perm_has_param(&field.update_permission)
+		|| field.reference.is_some()
+}
+
 /// A table, by namespace, database, name and catalog version: the key of the names its
 /// definitions refer to ([`CompiledUnits::table_names`]).
 pub(crate) type TableNamesKey = (NamespaceId, DatabaseId, crate::val::TableName, uuid::Uuid);
@@ -530,10 +551,15 @@ async fn table_names(
 			names.view(view);
 		}
 	}
-	// Read fields and events without keeping what is compiled: the reads a compilation records
-	// can name every table of the database (the speculation's walk over every table notes
-	// each), and only the names the clauses hold are wanted here.
-	for field in txn.all_tb_fields_unkept(ns, db, tb).await.ok()?.iter() {
+	// Read without keeping what is compiled: the reads a compilation records can name every
+	// table of the database (the speculation's walk over every table notes each), and only the
+	// `$` names the clauses hold are wanted here.
+	for field in txn
+		.all_tb_fields_unkept_matching(ns, db, tb, stored_field_has_param_candidate)
+		.await
+		.ok()?
+		.iter()
+	{
 		for expr in [&field.value, &field.assert].into_iter().flatten() {
 			names.field_value(expr);
 		}

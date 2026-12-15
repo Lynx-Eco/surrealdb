@@ -8659,7 +8659,7 @@ impl Transaction {
 		let qey = cache::tx::Lookup::DbReferenceFields(ns, db);
 		if held && let Some(entry) = self.cache.get(&qey) {
 			let read = entry.try_into_type::<ReferenceFields>()?;
-			if Arc::ptr_eq(&read.state, &state) || *read.state == *state {
+			if Arc::ptr_eq(&read.state, &state) || state.proves_unchanged_since(&read.state) {
 				return Ok(read);
 			}
 		}
@@ -8675,8 +8675,16 @@ impl Transaction {
 			}
 			return Ok(kept);
 		}
+		let seeded = if previous.is_none() {
+			self.epoch_catalog().and_then(|(_, shared)| shared.last_reference_fields(ns, db))
+		} else {
+			None
+		};
+		let previous = previous.or(seeded.as_ref());
+		// Only where every table's version is proven: a table without one reads the same in two
+		// states whatever its fields became between them, so its fields are read again below.
 		if let Some(previous) = previous
-			&& *previous.state == *state
+			&& state.proves_unchanged_since(&previous.state)
 		{
 			let fields = Arc::new(ReferenceFields {
 				state,
@@ -8689,6 +8697,9 @@ impl Transaction {
 				|epoch| crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
 				&fields,
 			);
+			if let Some(epoch) = self.catalog_epoch() {
+				self.triggers.epoch_catalog.keep_last_reference_fields(epoch, ns, db, &fields);
+			}
 			return Ok(fields);
 		}
 		let version_of = |state: &DatabaseCatalogState| -> HashMap<TableName, Uuid> {
@@ -8724,6 +8735,9 @@ impl Transaction {
 			|epoch| crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
 			&fields,
 		);
+		if let Some(epoch) = self.catalog_epoch() {
+			self.triggers.epoch_catalog.keep_last_reference_fields(epoch, ns, db, &fields);
+		}
 		Ok(fields)
 	}
 
@@ -8912,6 +8926,45 @@ impl Transaction {
 		let stored: Arc<[catalog::StoredFieldDefinition]> =
 			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
 		catalog::fields_from_stored(&stored)
+	}
+
+	/// Like [`Self::all_tb_fields_unkept`], compiling only the stored fields
+	/// for which `keep` holds when `tb`'s field list is not already held by
+	/// this transaction or its catalog epoch. When the list is already held,
+	/// it is answered whole.
+	///
+	/// Derived record-id component fields are not synthesized when compiling
+	/// from storage: callers use this for field clauses (`VALUE`, `ASSERT`,
+	/// `DEFAULT`, `COMPUTED`, `REFERENCE`, permissions), none of which a
+	/// derived component carries beyond a bare `id[i]` computed read.
+	pub async fn all_tb_fields_unkept_matching(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+		mut keep: impl FnMut(&catalog::StoredFieldDefinition) -> bool,
+	) -> Result<Arc<[catalog::FieldDefinition]>> {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
+		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
+		if let Some(val) = self.cache.get(&qey) {
+			return val.try_into_fds();
+		}
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(held) = shared.get::<Arc<[catalog::FieldDefinition]>>(
+				&crate::cache::epoch::Lookup::Fields(epoch, ns, db, tb),
+			) {
+			return Ok(Arc::clone(&*held));
+		}
+		let range = FieldPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), None).await?;
+		let stored: Arc<[catalog::StoredFieldDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		stored.iter().filter(|f| keep(f)).map(catalog::FieldDefinition::from_stored).collect()
 	}
 
 	/// The events of `tb` as [`TableProvider::all_tb_events`] reads them at
@@ -16031,6 +16084,22 @@ pub struct DatabaseCatalogState {
 	/// Every proven catalog version stamped in the database, by table, in key
 	/// order: those of the tables it defines and of tables since removed.
 	pub versions: Vec<(TableName, Uuid)>,
+}
+
+impl DatabaseCatalogState {
+	/// Whether no table's catalog changed between `before` and this state: the two are equal,
+	/// and every table the database defines has a proven version. Equality alone does not say
+	/// so. A table whose version is not proven is in `tables` and not in `versions`, so the
+	/// states before and after a change to it are equal where neither proves its version.
+	fn proves_unchanged_since(&self, before: &Self) -> bool {
+		if self != before {
+			return false;
+		}
+		// Both lists are in key order, so one pass finds each table's version. A table missed for
+		// a difference in the order would read as unproven, which only costs a read.
+		let mut versions = self.versions.iter();
+		self.tables.iter().all(|table| versions.any(|(versioned, _)| versioned == table))
+	}
 }
 
 /// The `REFERENCE` fields of every table of a database, and the catalog

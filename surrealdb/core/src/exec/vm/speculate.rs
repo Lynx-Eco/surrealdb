@@ -768,7 +768,15 @@ pub(super) async fn every_table_reach(
 		// epoch, and keeping each table's compiled fields and events would hold the schema of
 		// every table for as long as the epoch's definitions are kept.
 		let events = txn.all_tb_events_unkept(ns, db, &table).await.ok()?;
-		let fields = txn.all_tb_fields_unkept(ns, db, &table).await.ok()?;
+		let fields = txn
+			.all_tb_fields_unkept_matching(ns, db, &table, |field| {
+				field.value.is_some()
+					|| field.assert.is_some()
+					|| field.default.expression().is_some()
+					|| field.reference.as_ref().is_some_and(|r| r.materialize.is_some())
+			})
+			.await
+			.ok()?;
 		let views = txn.all_tb_views(ns, db, &table, None).await.ok()?;
 		// An asynchronous event runs in a transaction of its own, after this
 		// one commits.

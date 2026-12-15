@@ -99,10 +99,10 @@
 //! again when it is next needed.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use quick_cache::sync::{Cache, DefaultLifecycle};
-use quick_cache::{DefaultHashBuilder, Equivalent, OptionsBuilder, Weighter};
+use quick_cache::{DefaultHashBuilder, Equivalent, OptionsBuilder, UnitWeighter, Weighter};
 use surrealdb_catalog::{
 	DatabaseId, EventDefinition, FieldDefinition, IndexId, NamespaceId, TableDefinition,
 };
@@ -533,9 +533,18 @@ pub(crate) struct EpochCatalog {
 	/// are answered only through the catalog they were read through.
 	id: std::sync::atomic::AtomicU64,
 	entries: Cache<Key, Held, HeldWeight>,
+	/// The most recent `ReferenceFields` read per database (with the catalog
+	/// epoch it was read under), kept across catalog epochs solely as a
+	/// `previous` seed for [`crate::tx::Transaction::reference_fields`]: each
+	/// table's entry is reused only when its live proven catalog version matches
+	/// `previous.state`, so an older seed never answers stale fields. Cleared by
+	/// [`Self::clear`] and disabled when bounded to 0 bytes.
+	last_reference_fields: Cache<(NamespaceId, DatabaseId), (u64, Arc<crate::tx::ReferenceFields>)>,
 	/// Whether each entry weighs its estimated bytes against a bound in bytes,
 	/// rather than one against [`CAPACITY`]. Fixed when the cache is built.
 	in_bytes: bool,
+	/// Whether the cache is currently bounded to 0 bytes (keeps nothing).
+	zero_bound: AtomicBool,
 	/// The newest catalog epoch an entry was kept under.
 	newest_catalog: AtomicU64,
 	/// The newest build epoch an entry was kept under.
@@ -603,12 +612,65 @@ impl EpochCatalog {
 				)
 			}
 		};
+		let seed_options = OptionsBuilder::new()
+			.estimated_items_capacity(16)
+			.weight_capacity(16)
+			.shards(1)
+			.build()
+			.expect("valid reference seed options");
+		let last_reference_fields = Cache::with_options(
+			seed_options,
+			UnitWeighter,
+			DefaultHashBuilder::default(),
+			DefaultLifecycle::default(),
+		);
 		Self {
 			id: AtomicU64::new(next_catalog_id()),
 			entries,
+			last_reference_fields,
 			in_bytes: bytes.is_some(),
+			zero_bound: AtomicBool::new(bytes == Some(0)),
 			newest_catalog: AtomicU64::new(0),
 			newest_build: AtomicU64::new(0),
+		}
+	}
+
+	/// The most recent `ReferenceFields` read kept for `ns`/`db`, for
+	/// incremental diffing by table catalog version across epoch moves.
+	pub(crate) fn last_reference_fields(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+	) -> Option<Arc<crate::tx::ReferenceFields>> {
+		if self.zero_bound.load(Ordering::Acquire) {
+			return None;
+		}
+		self.last_reference_fields.get(&(ns, db)).map(|(_, fields)| fields)
+	}
+
+	/// Record `fields` as the latest `ReferenceFields` seed for `ns`/`db` if
+	/// `catalog` is not older than the newest epoch kept (nor older than an
+	/// existing seed for this database) and the cache is not bounded to 0 bytes.
+	pub(crate) fn keep_last_reference_fields(
+		&self,
+		catalog: u64,
+		ns: NamespaceId,
+		db: DatabaseId,
+		fields: &Arc<crate::tx::ReferenceFields>,
+	) {
+		if self.zero_bound.load(Ordering::Acquire)
+			|| catalog < self.newest_catalog.load(Ordering::Acquire)
+		{
+			return;
+		}
+		if let Some((prev_epoch, _)) = self.last_reference_fields.get(&(ns, db))
+			&& prev_epoch > catalog
+		{
+			return;
+		}
+		self.last_reference_fields.insert((ns, db), (catalog, Arc::clone(fields)));
+		if self.zero_bound.load(Ordering::Acquire) {
+			self.last_reference_fields.clear();
 		}
 	}
 
@@ -721,6 +783,7 @@ impl EpochCatalog {
 				}
 			}
 		});
+		self.last_reference_fields.clear();
 	}
 
 	/// How many definitions are kept, across epochs.
@@ -745,6 +808,10 @@ impl EpochCatalog {
 	/// be held against them.
 	pub(crate) fn resize(&self, bytes: u64) -> bool {
 		if self.in_bytes {
+			self.zero_bound.store(bytes == 0, Ordering::Release);
+			if bytes == 0 {
+				self.last_reference_fields.clear();
+			}
 			self.entries.set_capacity(bytes);
 		}
 		self.in_bytes
@@ -993,5 +1060,47 @@ mod tests {
 			weight::ENTRY,
 			"an unknown type"
 		);
+	}
+
+	/// The cross-epoch `ReferenceFields` seed ignores older epochs, clears on `clear` and
+	/// `resize(0)`, and keeps nothing when built with a 0-byte bound.
+	#[test]
+	fn last_reference_fields_respects_clear_zero_bound_and_epoch_order() {
+		let (ns, db) = (NamespaceId(1), DatabaseId(1));
+		let empty = |name: &str| {
+			Arc::new(crate::tx::ReferenceFields {
+				state: Arc::new(crate::tx::DatabaseCatalogState {
+					tables: vec![TableName::from(name)],
+					versions: Vec::new(),
+				}),
+				tables: Vec::new(),
+			})
+		};
+		let catalog = EpochCatalog::bounded(Some(8 * weight::ENTRY));
+		let v1 = empty("one");
+		let v2 = empty("two");
+		let stale = empty("stale");
+		catalog.insert(Lookup::ReferenceFields(1, ns, db), Arc::clone(&v1));
+		catalog.keep_last_reference_fields(1, ns, db, &v1);
+		assert!(Arc::ptr_eq(&catalog.last_reference_fields(ns, db).unwrap(), &v1));
+		catalog.insert(Lookup::ReferenceFields(2, ns, db), Arc::clone(&v2));
+		catalog.keep_last_reference_fields(2, ns, db, &v2);
+		catalog.keep_last_reference_fields(1, ns, db, &stale);
+		assert!(
+			Arc::ptr_eq(&catalog.last_reference_fields(ns, db).unwrap(), &v2),
+			"an older epoch cannot overwrite a newer seed"
+		);
+		catalog.clear();
+		assert!(catalog.last_reference_fields(ns, db).is_none());
+		catalog.keep_last_reference_fields(2, ns, db, &v2);
+		assert!(catalog.last_reference_fields(ns, db).is_some());
+		assert!(catalog.resize(0));
+		assert!(catalog.last_reference_fields(ns, db).is_none());
+		catalog.keep_last_reference_fields(2, ns, db, &v2);
+		assert!(catalog.last_reference_fields(ns, db).is_none());
+
+		let none = EpochCatalog::bounded(Some(0));
+		none.keep_last_reference_fields(1, ns, db, &v1);
+		assert!(none.last_reference_fields(ns, db).is_none());
 	}
 }
