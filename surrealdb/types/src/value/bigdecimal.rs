@@ -288,6 +288,13 @@ impl BigDecimal {
 		self.scale
 	}
 
+	/// An estimate of the heap bytes this decimal's coefficient holds: the
+	/// minimum whole bytes needed for its bits, excluding allocator capacity
+	/// and overhead.
+	pub fn heap_bytes(&self) -> usize {
+		(self.coefficient.bits() as usize).div_ceil(8)
+	}
+
 	/// Whether the value is zero, regardless of its sign or scale.
 	pub fn is_zero(&self) -> bool {
 		self.coefficient.is_zero()
@@ -853,6 +860,18 @@ fn parse_exponent(text: &str) -> Result<i64, BigDecimalError> {
 	} else {
 		magnitude
 	})
+}
+
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for BigDecimal {
+	/// An `i64` coefficient at a scale of at most 255.
+	fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+		let coefficient = u.arbitrary::<i64>()?;
+		let scale = u.arbitrary::<u8>()?;
+		format!("{coefficient}e-{scale}")
+			.parse::<BigDecimal>()
+			.map_err(|_| arbitrary::Error::IncorrectFormat)
+	}
 }
 
 impl FromStr for BigDecimal {

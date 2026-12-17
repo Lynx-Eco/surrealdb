@@ -28,6 +28,8 @@ pub(crate) mod metered;
 pub(crate) mod path;
 pub(crate) mod prefixed;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use cloud::refuses_settings;
 // Expose type for external composers
 pub use path::ObjectKey;
 
@@ -544,6 +546,13 @@ impl<'a> Listing<'a> {
 ///
 /// All methods return boxed futures to allow for async operations and trait object usage.
 pub trait ObjectStore: Send + Sync + 'static {
+	/// Whether the objects live only in this process, for as long as it holds
+	/// the store, so that no other process can ever read them. A store that
+	/// wraps another reports what the store it wraps does.
+	fn is_ephemeral(&self) -> bool {
+		false
+	}
+
 	/// Stores data at the specified key, overwriting any existing data.
 	fn put<'a>(
 		&'a self,
@@ -687,6 +696,10 @@ pub trait ObjectStore: Send + Sync + 'static {
 }
 
 impl ObjectStore for Arc<dyn ObjectStore> {
+	fn is_ephemeral(&self) -> bool {
+		(**self).is_ephemeral()
+	}
+
 	fn put<'a>(
 		&'a self,
 		key: &'a ObjectKey,
@@ -976,20 +989,32 @@ pub(crate) async fn assert_put_streamed_contract(store: &dyn ObjectStore) {
 	);
 
 	// An aborted conditional write must not leave the key claimed, or a
-	// disconnect would permanently block the key it was reserving.
-	let reserved = ObjectKey::new("/put-conditional-aborted.bin");
-	let aborted: BoxStream<'static, Result<Bytes, String>> = Box::pin(stream::iter(vec![
-		Ok(Bytes::from_static(b"partial")),
-		Err("client went away".to_string()),
-	]));
-	store
-		.put_streamed(&reserved, aborted, PutCondition::IfNotExists.into())
-		.await
-		.expect_err("an errored stream must fail");
-	assert!(
-		!store.exists(&reserved).await.unwrap(),
-		"an aborted conditional write must leave the key free"
-	);
+	// disconnect would permanently block the key it was reserving — both below
+	// and above the cloud backend's 8 MiB multipart threshold, where the key is
+	// reserved with a zero-byte placeholder before the upload begins.
+	for (reserved_key, first_chunk) in [
+		("/put-conditional-aborted.bin", Bytes::from_static(b"partial")),
+		("/put-conditional-aborted-large.bin", Bytes::from(vec![b'x'; 8 * 1024 * 1024])),
+	] {
+		let reserved = ObjectKey::new(reserved_key);
+		let aborted: BoxStream<'static, Result<Bytes, String>> =
+			Box::pin(stream::iter(vec![Ok(first_chunk), Err("client went away".to_string())]));
+		store
+			.put_streamed(&reserved, aborted, PutCondition::IfNotExists.into())
+			.await
+			.expect_err("an errored stream must fail");
+		assert!(
+			!store.exists(&reserved).await.unwrap(),
+			"an aborted conditional write must leave {reserved_key} free"
+		);
+		assert!(store.head(&reserved).await.unwrap().is_none());
+		assert!(store.get(&reserved).await.unwrap().is_none());
+		store
+			.put_streamed(&reserved, chunks(&[b"recovered"]), PutCondition::IfNotExists.into())
+			.await
+			.expect("a subsequent conditional write must succeed after an aborted one");
+		assert_eq!(store.get(&reserved).await.unwrap().as_deref(), Some(&b"recovered"[..]));
+	}
 
 	let fresh = ObjectKey::new("/put-aborted.bin");
 	let aborted: BoxStream<'static, Result<Bytes, String>> = Box::pin(stream::iter(vec![

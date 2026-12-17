@@ -651,11 +651,16 @@ impl Tasks {
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	pub async fn resolve(self) -> Result<(), Error> {
 		for task in self.0 {
-			// Surface a task that panicked or was aborted. The maintenance
-			// scheduler carries several jobs, so losing it silently would stop
-			// all of them while shutdown still reported success.
+			// Surface a task that panicked. The maintenance scheduler carries
+			// several jobs, so losing it silently would stop all of them while
+			// shutdown still reported success. Cancellation is expected when a
+			// task is aborted or the tokio runtime drops during teardown.
 			if let Err(e) = task.await {
-				error!("Background task did not shut down cleanly: {e}");
+				if e.is_cancelled() {
+					debug!("Background task was cancelled during shutdown: {e}");
+				} else {
+					error!("Background task did not shut down cleanly: {e}");
+				}
 			}
 		}
 		Ok(())
@@ -2301,5 +2306,101 @@ mod test {
 		let event = recorder.last().unwrap();
 		assert_eq!((event.items, event.oldest_age, event.backlog), (0, None, false));
 		assert_eq!(event.lease, TaskLeaseState::Held, "the job's standing on failure");
+	}
+
+	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+	mod resolve_logging {
+		use std::fmt;
+		use std::sync::{Arc, Mutex};
+
+		use common::rt::spawn;
+		use tracing::field::{Field, Visit};
+		use tracing::instrument::WithSubscriber;
+		use tracing::{Event, Level, Subscriber};
+		use tracing_subscriber::layer::{Context, SubscriberExt};
+		use tracing_subscriber::{Layer, registry};
+
+		use super::super::Tasks;
+
+		#[derive(Debug)]
+		struct RecordedEvent {
+			level: Level,
+			message: String,
+		}
+
+		#[derive(Default)]
+		struct MessageVisitor(String);
+
+		impl Visit for MessageVisitor {
+			fn record_str(&mut self, field: &Field, value: &str) {
+				if field.name() == "message" {
+					self.0.push_str(value);
+				}
+			}
+
+			fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+				if field.name() == "message" {
+					use fmt::Write;
+					let _ = write!(self.0, "{value:?}");
+				}
+			}
+		}
+
+		struct EventCollector(Arc<Mutex<Vec<RecordedEvent>>>);
+
+		impl<S: Subscriber> Layer<S> for EventCollector {
+			fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+				if event.metadata().target() == "surrealdb_core::kvs::tasks" {
+					let mut visitor = MessageVisitor::default();
+					event.record(&mut visitor);
+					self.0.lock().unwrap().push(RecordedEvent {
+						level: *event.metadata().level(),
+						message: visitor.0,
+					});
+				}
+			}
+		}
+
+		async fn resolve_and_collect(tasks: Tasks) -> Vec<RecordedEvent> {
+			let events = Arc::new(Mutex::new(Vec::new()));
+			let subscriber = registry().with(EventCollector(Arc::clone(&events)));
+			tasks.resolve().with_subscriber(subscriber).await.unwrap();
+			std::mem::take(&mut *events.lock().unwrap())
+		}
+
+		#[tokio::test]
+		async fn resolve_logs_cancelled_task_at_debug_without_error_or_warn() {
+			let handle = spawn(std::future::pending::<()>());
+			handle.abort();
+			let events = resolve_and_collect(Tasks(vec![Box::pin(handle)])).await;
+
+			assert!(
+				!events.iter().any(|e| matches!(e.level, Level::ERROR | Level::WARN)),
+				"cancelled task must not emit ERROR or WARN events: {events:?}"
+			);
+			assert!(
+				events.iter().any(|e| {
+					e.level == Level::DEBUG
+						&& e.message.contains("Background task was cancelled during shutdown")
+				}),
+				"expected DEBUG cancellation event, got: {events:?}"
+			);
+		}
+
+		#[tokio::test]
+		async fn resolve_logs_panicking_task_at_error() {
+			let handle = spawn(async {
+				panic!("simulated background task panic");
+			});
+			let events = resolve_and_collect(Tasks(vec![Box::pin(handle)])).await;
+
+			assert!(
+				events.iter().any(|e| {
+					e.level == Level::ERROR
+						&& e.message.contains("Background task did not shut down cleanly")
+				}),
+				"expected ERROR event for panicking task, got: {events:?}"
+			);
+		}
 	}
 }

@@ -1082,6 +1082,76 @@ async fn a_versioned_export_is_refused_as_an_invalid_argument() {
 	);
 }
 
+/// A spec-following client checks `GetCapabilities` before sending
+/// `ExportConfig.Tables.excluded`, because the protocol tells it to withhold
+/// that arm from a server that does not advertise `EXPORT_EXCLUDE_TABLES`. Both
+/// halves of that contract -- the flag in the handshake, and the excluded-table
+/// export it promises -- must hold together on the wire.
+#[tokio::test]
+async fn get_capabilities_advertises_export_exclude_tables_and_serves_it() {
+	use surrealdb_protocol::proto::rpc::v1 as rpc;
+
+	let server = TestServer::start().await;
+	let db = server.connect_as_root().await;
+	db.query("CREATE person:1 SET name = 'kept'; CREATE audit:1 SET note = 'dropped';")
+		.await
+		.expect("send")
+		.check()
+		.expect("seed");
+
+	let mut client = SurrealDbServiceClient::connect(format!("http://{}", server.address))
+		.await
+		.expect("a raw gRPC client");
+	let capabilities = client
+		.get_capabilities(rpc::GetCapabilitiesRequest::default())
+		.await
+		.expect("get_capabilities")
+		.into_inner()
+		.capabilities
+		.expect("the server reports its capabilities");
+	assert_eq!(
+		capabilities.capabilities,
+		vec!["SESSIONS", "TRANSACTIONS", "LIVE_QUERIES", "REFRESH_TOKENS", "EXPORT_EXCLUDE_TABLES",]
+	);
+
+	let context = authenticate(&mut client).await;
+	let mut stream = client
+		.export_surql(rpc::ExportSurqlRequest {
+			context,
+			config: Some(rpc::ExportConfig {
+				records: true,
+				tables: Some(rpc::export_config::Tables {
+					selection: Some(rpc::export_config::tables::Selection::Excluded(
+						rpc::export_config::ExcludedTables {
+							tables: vec!["audit".to_string()],
+						},
+					)),
+				}),
+				..Default::default()
+			}),
+		})
+		.await
+		.expect("export with excluded tables")
+		.into_inner();
+
+	let mut body = Vec::new();
+	let mut saw_trailer = false;
+	while let Some(response) = stream.message().await.expect("a frame") {
+		match response.frame {
+			Some(rpc::export_surql_response::Frame::Chunk(chunk)) => {
+				body.extend_from_slice(&chunk.data);
+			}
+			Some(rpc::export_surql_response::Frame::Trailer(_)) => saw_trailer = true,
+			Some(rpc::export_surql_response::Frame::Error(e)) => panic!("export failed: {e:?}"),
+			None => panic!("a frame with no payload"),
+		}
+	}
+	assert!(saw_trailer, "a complete export ends with a trailer");
+	let text = String::from_utf8(body).expect("the export is utf-8");
+	assert!(text.contains("person:1"), "non-excluded tables must be exported: {text}");
+	assert!(!text.contains("audit"), "excluded tables must be omitted: {text}");
+}
+
 /// An import streams a whole database up, so it is the request worth
 /// compressing -- and the only one. Small calls are left alone, because framing
 /// and compressing a few hundred bytes costs more than it saves.
@@ -1341,4 +1411,278 @@ async fn a_tls_configuration_on_plaintext_grpc_is_refused() {
 		.await
 		.expect_err("a TLS configuration on grpc:// must be refused");
 	assert!(error.to_string().contains("grpcs://"), "{error}");
+}
+
+/// A gRPC request deadline (`RequestContext.timeout`) that cuts a write
+/// statement short after it has written part of its change poisons the
+/// client-owned transaction so a subsequent `Commit` is refused rather than
+/// making the half-applied statement durable, while a pre-write timeout and a
+/// completed write leave the transaction committable.
+#[tokio::test]
+async fn a_request_deadline_poisons_a_client_owned_transaction_only_after_writing() {
+	use surrealdb_protocol::proto::rpc::v1::{
+		BeginTransactionRequest, CommitTransactionRequest, LiveQueryRegistration, SubscribeRequest,
+		subscribe_request,
+	};
+	use surrealdb_protocol::proto::v1 as proto;
+
+	let server = TestServer::start().await;
+	let setup = server.connect_as_root().await;
+	setup
+		.query(
+			"DEFINE TABLE item SCHEMALESS;
+			 DEFINE TABLE marker SCHEMALESS;
+			 CREATE marker:1 SET n = 0 RETURN NONE;
+			 DEFINE EVENT slow ON item WHEN $after.slow = true
+			     THEN { UPDATE marker:1 SET n += 1 RETURN NONE; sleep(1h) };",
+		)
+		.await
+		.expect("send")
+		.check()
+		.expect("define schema");
+
+	let timed_config = Config::new().query_timeout(Duration::from_millis(300));
+	let db = Surreal::new::<Grpc>((server.address.to_string(), timed_config))
+		.await
+		.expect("connect with query timeout");
+	db.signin(Root {
+		username: USER.to_string(),
+		password: PASS.to_string(),
+	})
+	.await
+	.expect("signin");
+	db.use_ns("test").use_db("test").await.expect("use");
+
+	// 1. Streaming `Query` path: a `CREATE` whose event writes `marker:1` and then hits
+	//    `RequestContext.timeout` poisons the transaction so `commit` is refused and nothing
+	//    persists.
+	let txn = db.clone().begin().await.expect("begin");
+	txn.query("CREATE item:earlier SET slow = false RETURN NONE")
+		.await
+		.expect("earlier write")
+		.check()
+		.expect("earlier write succeeded");
+	let err = txn
+		.query("CREATE item:half SET slow = true RETURN NONE")
+		.await
+		.expect_err("mid-write query must fail on deadline");
+	assert!(err.to_string().contains("exceeded the timeout"), "expected timeout error, got: {err}",);
+	let commit_err = txn
+		.commit()
+		.await
+		.expect_err("commit of transaction with half-applied statement must fail");
+	assert!(
+		commit_err.to_string().contains("A statement failed after writing part of its change"),
+		"expected poisoned-transaction refusal, got: {commit_err}",
+	);
+
+	let items: Vec<Value> = setup.select("item").await.expect("select items");
+	assert!(items.is_empty(), "neither earlier nor half-applied record may commit: {items:?}");
+	let mut marker_res = setup.query("SELECT VALUE n FROM marker").await.expect("select marker");
+	let markers: Vec<i64> = marker_res.take(0).expect("marker count");
+	assert_eq!(markers, vec![0], "event side effect must not commit");
+
+	// 2. Buffered `GrpcService::execute` path (`Subscribe` with a query and
+	//    `RequestContext.timeout`), which drops the dispatch future directly via
+	//    `tokio::time::timeout`.
+	let mut client = SurrealDbServiceClient::connect(format!("http://{}", server.address))
+		.await
+		.expect("raw gRPC client");
+	let session = client
+		.attach_session(AttachSessionRequest::default())
+		.await
+		.expect("attach")
+		.into_inner()
+		.session
+		.expect("session id");
+	let base_ctx = RequestContext {
+		session: Some(session.clone()),
+		transaction: None,
+		timeout: None,
+	};
+	client
+		.signin(SigninRequest {
+			context: Some(base_ctx.clone()),
+			access_method: Some(AccessMethod {
+				method: Some(access_method::Method::User(UserCredentials {
+					username: USER.to_string(),
+					password: PASS.to_string(),
+					..Default::default()
+				})),
+			}),
+		})
+		.await
+		.expect("raw signin");
+	client
+		.r#use(UseRequest {
+			context: Some(base_ctx.clone()),
+			namespace: Some(NullableString {
+				value: Some(nullable_string::Value::Some("test".to_string())),
+			}),
+			database: Some(NullableString {
+				value: Some(nullable_string::Value::Some("test".to_string())),
+			}),
+		})
+		.await
+		.expect("raw use");
+	let raw_txn = client
+		.begin_transaction(BeginTransactionRequest {
+			context: Some(base_ctx),
+		})
+		.await
+		.expect("raw begin")
+		.into_inner()
+		.transaction
+		.expect("transaction id");
+	let sub_status = client
+		.subscribe(SubscribeRequest {
+			context: Some(RequestContext {
+				session: Some(session.clone()),
+				transaction: Some(raw_txn.clone()),
+				timeout: Some(proto::Duration {
+					seconds: 0,
+					nanos: 300_000_000,
+				}),
+			}),
+			subscribe_to: Some(subscribe_request::SubscribeTo::Query(LiveQueryRegistration {
+				query: "CREATE item:dropped SET slow = true RETURN NONE; LIVE SELECT * FROM item"
+					.to_string(),
+				variables: None,
+			})),
+			resume_from: None,
+		})
+		.await
+		.expect_err("subscribe query must time out");
+	assert!(
+		sub_status.message().contains("exceeded the timeout"),
+		"expected timeout status, got: {sub_status}",
+	);
+	let raw_commit_err = client
+		.commit_transaction(CommitTransactionRequest {
+			context: Some(RequestContext {
+				session: Some(session),
+				transaction: Some(raw_txn),
+				timeout: None,
+			}),
+		})
+		.await
+		.expect_err("commit after dropped execute future must fail");
+	assert!(
+		raw_commit_err.message().contains("A statement failed after writing part of its change"),
+		"expected poisoned-transaction status, got: {raw_commit_err}",
+	);
+	let items: Vec<Value> = setup.select("item").await.expect("select items after raw commit");
+	assert!(items.is_empty(), "dropped write must not commit: {items:?}");
+
+	// 3. Pre-write timeout and normal completed writes: an earlier completed write stays
+	//    committable when a subsequent query times out before writing anything.
+	let txn = db.begin().await.expect("begin clean transaction");
+	txn.query("CREATE item:kept SET slow = false RETURN NONE")
+		.await
+		.expect("completed write")
+		.check()
+		.expect("completed write succeeded");
+	let pre_write_err =
+		txn.query("RETURN sleep(1h)").await.expect_err("pre-write sleep must time out");
+	assert!(
+		pre_write_err.to_string().contains("exceeded the timeout"),
+		"expected timeout error, got: {pre_write_err}",
+	);
+	txn.commit().await.expect("pre-write timeout must leave transaction committable");
+
+	let items: Vec<Value> = setup.select("item").await.expect("select committed item");
+	assert_eq!(items.len(), 1, "completed write before pre-write timeout must commit");
+}
+
+/// The transactions the server holds open are bounded across every attached
+/// session: sessions are free to attach, so a count kept per session alone
+/// lets the total grow with the number of them. Refusing one caller's
+/// `BeginTransaction` leaves the service answering, and ending a transaction
+/// makes room for the next.
+#[tokio::test]
+async fn open_transactions_are_bounded_across_attached_sessions() {
+	use surrealdb_protocol::proto::rpc::v1::{
+		BeginTransactionRequest, CancelTransactionRequest, DetachSessionRequest, HealthRequest,
+	};
+
+	let server = TestServer::start().await;
+	let mut client = SurrealDbServiceClient::connect(format!("http://{}", server.address))
+		.await
+		.expect("raw gRPC client");
+	let context = |session: &surrealdb_protocol::proto::v1::Uuid, transaction| RequestContext {
+		session: Some(session.clone()),
+		transaction,
+		timeout: None,
+	};
+
+	let mut opened = Vec::new();
+	let mut refused = None;
+	'sessions: for _ in 0..200 {
+		let session = client
+			.attach_session(AttachSessionRequest::default())
+			.await
+			.expect("attach")
+			.into_inner()
+			.session
+			.expect("session id");
+		for _ in 0..64 {
+			match client
+				.begin_transaction(BeginTransactionRequest {
+					context: Some(context(&session, None)),
+				})
+				.await
+			{
+				Ok(response) => opened.push((
+					session.clone(),
+					response.into_inner().transaction.expect("transaction id"),
+				)),
+				Err(status) => {
+					refused = Some((session, status));
+					break 'sessions;
+				}
+			}
+		}
+	}
+	let (refused_session, status) = refused.expect(
+		"the transactions held open across every session must be bounded, but none was refused",
+	);
+	assert!(!opened.is_empty(), "the bound must still admit transactions");
+	assert_eq!(
+		status.code(),
+		tonic::Code::InvalidArgument,
+		"a refused begin reports the limit: {status}"
+	);
+
+	// The refusal does not take the service down for anyone.
+	client.health(HealthRequest::default()).await.expect("health after the refusal");
+
+	// Cancelling a transaction makes room for another.
+	let (owner, transaction) = opened.pop().expect("an open transaction");
+	client
+		.cancel_transaction(CancelTransactionRequest {
+			context: Some(context(&owner, Some(transaction))),
+		})
+		.await
+		.expect("cancel");
+	client
+		.begin_transaction(BeginTransactionRequest {
+			context: Some(context(&refused_session, None)),
+		})
+		.await
+		.expect("a cancelled transaction frees its slot");
+
+	// Detaching a session frees every slot it held.
+	let (victim, _) = opened[0].clone();
+	client
+		.detach_session(DetachSessionRequest {
+			context: Some(context(&victim, None)),
+		})
+		.await
+		.expect("detach");
+	client
+		.begin_transaction(BeginTransactionRequest {
+			context: Some(context(&refused_session, None)),
+		})
+		.await
+		.expect("a detached session's slots are reusable");
 }

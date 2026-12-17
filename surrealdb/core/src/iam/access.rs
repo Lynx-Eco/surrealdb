@@ -295,7 +295,7 @@ pub(crate) async fn create_refresh_token_record(
 	let opt = kvs.setup_options(&sess);
 	// Create a new context with a writeable transaction
 	let mut ctx = kvs.setup_ctx()?;
-	let tx = kvs.transaction(Write).await?.enclose();
+	let tx = kvs.transaction(Write).await?;
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
 	// Create a bearer grant to act as the refresh token
@@ -421,7 +421,7 @@ pub async fn revoke_refresh_token_record(
 	let opt = kvs.setup_options(&sess);
 	// Create a new context with a writeable transaction
 	let mut ctx = kvs.setup_ctx()?;
-	let tx = kvs.transaction(Write).await?.enclose();
+	let tx = kvs.transaction(Write).await?;
 	ctx.set_transaction(Arc::clone(&tx));
 	let ctx = ctx.freeze();
 	// Revoke the bearer grant that acted as the refresh token. The statement

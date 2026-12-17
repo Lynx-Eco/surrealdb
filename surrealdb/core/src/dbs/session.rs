@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -21,30 +22,18 @@ use crate::val::Value;
 ///
 /// Storing the internal form is what makes cloning a `Session` a pointer copy
 /// and removes the *conversion* from the query path: holding only the public
-/// form would make [`Session::values`] re-run `convert_public_value_to_internal`
+/// form would make [`Session::attached`] re-run `convert_public_value_to_internal`
 /// over the whole payload — a deep traversal allocating a fresh map per object
 /// and a fresh vector per array — on every query.
 ///
-/// PERFORMANCE, stated plainly because the `Arc` invites the wrong conclusion:
-/// the `Arc` removes the conversion and nothing else. `Session::values` still
-/// deep-clones the payload into the assembled `$session` object once per query,
-/// and `values()` is reached from `Context::attach_session` at
-/// every `attach_session` site in `kvs/ds.rs` — so every `execute`, `process`,
-/// `process_stream`, `evaluate` and API request pays it, *including* queries
-/// that never mention `$session.data`. `Value::Object`/`Value::Array` are inline
-/// (`VecMap`/`Vec`), so for the payload sizes `AccessDefinition::context`
-/// contemplates the cost is O(nodes) allocations and megabytes of memcpy per
-/// query, and it is the dominant term — not the conversion this type removed.
-///
-/// Removing it needs the assembled `$session` object memoised as one
-/// `Arc<Value>` and handed out by `Arc::clone`. Two things block that here, and
-/// neither is a small change: `Session`'s fields are all `pub`, so `ns`/`db`/
-/// `ac`/`rd`/`tk`/`exp` mutate with no chance to invalidate a cache, and a
-/// private cache field would make every `Session { .. }` literal outside this
-/// module fail to compile. `Value` has no `Arc`-backed variant either, so the
-/// payload cannot be shared into the object without a clone. Until one of those
-/// changes, treat a large `CONTEXT` payload as a per-query cost on every query
-/// the session runs.
+/// PERFORMANCE: the `Arc` removes the conversion and nothing else. Assembling
+/// the `$session` object deep-clones the payload into it, and
+/// [`Session::attached`] does so for every query of a session without an id,
+/// whether or not the query mentions `$session.data`. A session with an id has
+/// the assembled values kept while the session is unchanged, so a connection
+/// pays it again only when its session changes. `Value::Object`/`Value::Array`
+/// are inline (`VecMap`/`Vec`), so a large `CONTEXT` payload costs O(nodes)
+/// allocations each time it is assembled.
 ///
 /// Serialisation is defined on the public form, and equality on a digest of it
 /// (see the [`PartialEq`] impl); the internal form and the digest are both
@@ -199,6 +188,198 @@ impl<'de> Deserialize<'de> for SessionData {
 	}
 }
 
+/// Per-session sequence state backing SQL `currval()` and `lastval()`.
+///
+/// Shared across clones of a connection's [`Session`] via `Arc` so values drawn
+/// by `sequence::nextval` or set by `sequence::setval` in one statement are
+/// visible to later statements on the same connection. Excluded from
+/// serialisation and session equality.
+///
+/// `lastval` is the `currval` of the sequence `nextval` was last called on, as
+/// in PostgreSQL: a `setval` of that sequence changes the value it answers, and
+/// a `setval` alone never names the sequence it reads.
+#[derive(Clone, Debug, Default)]
+pub struct SequenceSession(Arc<parking_lot::Mutex<SequenceSessionInner>>);
+
+#[derive(Debug, Default)]
+struct SequenceSessionInner {
+	by_sequence: HashMap<String, i64>,
+	last_sequence: Option<String>,
+}
+
+impl SequenceSession {
+	/// Record a value drawn by `sequence::nextval(seq)` in this session, making
+	/// `seq` the sequence `lastval` reads.
+	pub fn record_draw(&self, seq: &str, value: i64) {
+		let mut inner = self.0.lock();
+		inner.by_sequence.insert(seq.to_owned(), value);
+		if inner.last_sequence.as_deref() != Some(seq) {
+			inner.last_sequence = Some(seq.to_owned());
+		}
+	}
+
+	/// Record a value set by `sequence::setval(seq, value, is_called)` in this
+	/// session. It is `seq`'s `currval`, and `lastval` only while `seq` is the
+	/// sequence `nextval` was last called on.
+	pub fn record_setval(&self, seq: &str, value: i64) {
+		self.0.lock().by_sequence.insert(seq.to_owned(), value);
+	}
+
+	/// Last value drawn or set for `seq` in this session.
+	pub fn currval(&self, seq: &str) -> Option<i64> {
+		self.0.lock().by_sequence.get(seq).copied()
+	}
+
+	/// The sequence `nextval` was last called on in this session.
+	pub fn last_sequence(&self) -> Option<String> {
+		self.0.lock().last_sequence.clone()
+	}
+
+	/// The `currval` of the sequence `nextval` was last called on in this
+	/// session.
+	pub fn lastval(&self) -> Option<i64> {
+		let inner = self.0.lock();
+		inner.last_sequence.as_ref().and_then(|seq| inner.by_sequence.get(seq)).copied()
+	}
+
+	/// Clear all per-session sequence state (used by `DISCARD ALL` / connection reset).
+	pub fn reset(&self) {
+		let mut inner = self.0.lock();
+		inner.by_sequence.clear();
+		inner.last_sequence = None;
+	}
+}
+
+impl PartialEq for SequenceSession {
+	fn eq(&self, _other: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for SequenceSession {}
+
+/// `ON COMMIT` action for a session-scoped SQL temporary table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TempOnCommit {
+	/// Preserve rows across transaction commits (default in PostgreSQL and MySQL).
+	#[default]
+	PreserveRows,
+	/// Delete all rows of the temporary table at transaction commit.
+	DeleteRows,
+	/// Drop the temporary table at transaction commit.
+	Drop,
+}
+
+/// One session-scoped temporary table owned by a connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TempTableEntry {
+	/// Internal SurrealDB backing table name (`__sql_tmp_<session_hex>_<logical>`).
+	pub physical_name: String,
+	/// PostgreSQL `ON COMMIT` behaviour for this temporary table.
+	pub on_commit: TempOnCommit,
+}
+
+#[derive(Debug, Default)]
+struct TempTableState {
+	prefix: Option<String>,
+	tables: HashMap<String, TempTableEntry>,
+}
+
+/// Connection-scoped SQL temporary table registry.
+///
+/// SECURITY: Each connection lazily receives a unique random prefix (`__sql_tmp_<uuid>_`).
+/// Backing tables carry the reserved `__sql_tmp_` prefix so no other session can directly read,
+/// modify, or list them via `information_schema`, `pg_class`, or `SHOW TABLES`.
+#[derive(Clone, Debug, Default)]
+pub struct TempTableSession {
+	inner: Arc<parking_lot::RwLock<TempTableState>>,
+}
+
+impl TempTableSession {
+	/// Return this session's unique physical backing table prefix, creating one on first use.
+	pub fn ensure_prefix(&self) -> String {
+		{
+			let guard = self.inner.read();
+			if let Some(prefix) = &guard.prefix {
+				return prefix.clone();
+			}
+		}
+		let mut guard = self.inner.write();
+		guard
+			.prefix
+			.get_or_insert_with(|| format!("__sql_tmp_{}_", Uuid::now_v7().simple()))
+			.clone()
+	}
+
+	/// Return this session's unique physical backing table prefix if any temporary table has been
+	/// created on this session.
+	pub fn prefix_if_initialized(&self) -> Option<String> {
+		self.inner.read().prefix.clone()
+	}
+
+	/// Whether this session currently owns no temporary tables.
+	pub fn is_empty(&self) -> bool {
+		self.inner.read().tables.is_empty()
+	}
+
+	/// Look up a temporary table by its logical name.
+	pub fn get(&self, logical: &str) -> Option<TempTableEntry> {
+		self.inner.read().tables.get(logical).cloned()
+	}
+
+	/// Register or replace a temporary table owned by this session.
+	pub fn register(&self, logical: String, physical_name: String, on_commit: TempOnCommit) {
+		self.inner.write().tables.insert(
+			logical,
+			TempTableEntry {
+				physical_name,
+				on_commit,
+			},
+		);
+	}
+
+	/// Remove a temporary table by its logical name.
+	pub fn unregister(&self, logical: &str) -> Option<TempTableEntry> {
+		self.inner.write().tables.remove(logical)
+	}
+
+	/// Rename a logical temporary table while preserving its physical backing table.
+	pub fn rename(&self, old_logical: &str, new_logical: String) {
+		let mut guard = self.inner.write();
+		if let Some(entry) = guard.tables.remove(old_logical) {
+			guard.tables.insert(new_logical, entry);
+		}
+	}
+
+	/// Snapshot all currently registered temporary tables (for transactional rollback/savepoints).
+	pub fn snapshot(&self) -> HashMap<String, TempTableEntry> {
+		self.inner.read().tables.clone()
+	}
+
+	/// Restore the registered temporary tables from a prior [`Self::snapshot`].
+	pub fn restore(&self, snap: HashMap<String, TempTableEntry>) {
+		self.inner.write().tables = snap;
+	}
+
+	/// Return all `(logical_name, entry)` pairs currently owned by this session.
+	pub fn all_entries(&self) -> Vec<(String, TempTableEntry)> {
+		self.inner.read().tables.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+	}
+
+	/// Remove and return all `(logical_name, entry)` pairs owned by this session.
+	pub fn take_all(&self) -> Vec<(String, TempTableEntry)> {
+		self.inner.write().tables.drain().collect()
+	}
+}
+
+impl PartialEq for TempTableSession {
+	fn eq(&self, _other: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for TempTableSession {}
+
 /// Caller-supplied session input for one WebSocket connection or one HTTP/RPC request.
 ///
 /// **Lifetime:** shared by many queries on that connection or request.
@@ -252,6 +433,12 @@ pub struct Session {
 	/// When true, EXPLAIN ANALYZE output omits elapsed durations, making
 	/// output deterministic for testing.
 	pub redact_volatile_explain_attrs: bool,
+	/// Connection-scoped sequence state (`currval` / `lastval`).
+	#[serde(skip)]
+	pub sequences: SequenceSession,
+	/// Connection-scoped SQL temporary tables (PostgreSQL `TEMP` / MySQL `TEMPORARY`).
+	#[serde(skip)]
+	pub temp_tables: TempTableSession,
 }
 
 /// Completes one level of signin or signup credentials, which name it under
@@ -284,6 +471,139 @@ pub fn complete_credential(
 		Ok(())
 	} else {
 		Err(level)
+	}
+}
+
+/// How many sessions' assembled values [`SESSION_VALUES`] holds.
+const SESSION_VALUE_SLOTS: usize = 4096;
+
+/// The values assembled for recently seen sessions, one slot per session id
+/// modulo the slot count: a session whose slot another has taken is assembled
+/// again. A slot is valid for a session only while [`ValuesKey::matches`], so
+/// a change to any field the values derive from is never answered stale.
+static SESSION_VALUES: std::sync::LazyLock<SessionValues> = std::sync::LazyLock::new(|| {
+	SessionValues(
+		(0..SESSION_VALUE_SLOTS)
+			.map(|_| parking_lot::Mutex::new(None))
+			.collect::<Vec<_>>()
+			.into_boxed_slice(),
+	)
+});
+
+struct SessionValues(Box<[parking_lot::Mutex<Option<Arc<CachedValues>>>]>);
+
+struct CachedValues {
+	key: ValuesKey,
+	attached: Attached,
+}
+
+/// What a session contributes to a query's context: its values
+/// ([`Session::attached`]) and the session information read from its `$session`
+/// value, which is the last of them.
+#[derive(Clone)]
+pub(crate) struct Attached {
+	pub(crate) values: Arc<[(&'static str, Arc<Value>)]>,
+	pub(crate) info: Arc<crate::exec::context::SessionInfo>,
+}
+
+impl Attached {
+	fn of(values: Arc<[(&'static str, Arc<Value>)]>) -> Self {
+		let session = values
+			.iter()
+			.find(|(name, _)| *name == "session")
+			.map(|(_, value)| value)
+			.expect("a session's values hold its `$session` value");
+		let info = crate::dbs::executor::session_info_of(session);
+		Self {
+			values,
+			info,
+		}
+	}
+
+	/// The `$session` value the information was read from.
+	pub(crate) fn session_value(&self) -> &Arc<Value> {
+		&self.values.iter().find(|(name, _)| *name == "session").expect("held").1
+	}
+}
+
+/// How many nodes a token or record-auth value may hold for the session's
+/// values to be kept in [`SESSION_VALUES`].
+const SMALL_VALUE_NODES: usize = 256;
+
+/// Whether `value` holds at most [`SMALL_VALUE_NODES`] nodes.
+fn is_small(value: &PublicValue) -> bool {
+	fn walk(value: &PublicValue, budget: &mut usize) -> bool {
+		if *budget == 0 {
+			return false;
+		}
+		*budget -= 1;
+		match value {
+			PublicValue::Array(items) => items.iter().all(|item| walk(item, budget)),
+			PublicValue::Set(items) => items.iter().all(|item| walk(item, budget)),
+			PublicValue::Object(fields) => fields.iter().all(|(_, field)| walk(field, budget)),
+			PublicValue::None
+			| PublicValue::Null
+			| PublicValue::Bool(_)
+			| PublicValue::Number(_)
+			| PublicValue::String(_)
+			| PublicValue::Bytes(_)
+			| PublicValue::Duration(_)
+			| PublicValue::Datetime(_)
+			| PublicValue::Uuid(_)
+			| PublicValue::Geometry(_)
+			| PublicValue::Table(_)
+			| PublicValue::RecordId(_)
+			| PublicValue::File(_)
+			| PublicValue::Range(_)
+			| PublicValue::Regex(_)
+			| PublicValue::Date(_)
+			| PublicValue::Time(_)
+			| PublicValue::Timestamp(_)
+			| PublicValue::Interval(_) => true,
+		}
+	}
+	let mut budget = SMALL_VALUE_NODES;
+	walk(value, &mut budget)
+}
+
+/// The fields of a [`Session`] that [`Session::attached`] derives its answer from.
+struct ValuesKey {
+	ac: Option<String>,
+	exp: Option<i64>,
+	db: Option<String>,
+	id: Option<Uuid>,
+	ip: Option<String>,
+	ns: Option<String>,
+	or: Option<String>,
+	rd: Option<PublicValue>,
+	tk: Option<PublicValue>,
+}
+
+impl ValuesKey {
+	fn of(session: &Session) -> Self {
+		Self {
+			ac: session.ac.clone(),
+			exp: session.exp,
+			db: session.db.clone(),
+			id: session.id,
+			ip: session.ip.clone(),
+			ns: session.ns.clone(),
+			or: session.or.clone(),
+			rd: session.rd.clone(),
+			tk: session.tk.clone(),
+		}
+	}
+
+	fn matches(&self, session: &Session) -> bool {
+		self.id == session.id
+			&& self.exp == session.exp
+			&& self.ns == session.ns
+			&& self.db == session.db
+			&& self.ac == session.ac
+			&& self.ip == session.ip
+			&& self.or == session.or
+			&& self.rd == session.rd
+			&& self.tk == session.tk
 	}
 }
 
@@ -347,16 +667,58 @@ impl Session {
 	}
 
 	/// The ambient parameters this session contributes to a query's context.
+	#[cfg(test)]
+	pub(crate) fn values(&self) -> Arc<[(&'static str, Arc<Value>)]> {
+		self.attached().values
+	}
+
+	/// The ambient parameters this session contributes to a query's context, with the session
+	/// information read from its `$session` value.
 	///
-	/// Returns `Arc<Value>` rather than `Value` because
+	/// The values are `Arc<Value>` rather than `Value` because
 	/// [`crate::ctx::Context::add_values`] stores `Arc<Value>`: handing it one
 	/// already built saves re-wrapping every entry on every query.
 	///
-	/// The `Arc` wraps the *assembled* object, which is rebuilt here on every
-	/// query — so a `CONTEXT` payload is deep-cloned into it every time, whether
-	/// or not the query reads `$session.data`. See the PERFORMANCE note on
-	/// [`SessionData`] for why that clone cannot be memoised away yet.
-	pub(crate) fn values(&self) -> Vec<(&'static str, Arc<Value>)> {
+	/// A session with an id and no `CONTEXT` payload ([`Self::values_are_cacheable`])
+	/// is answered from [`SESSION_VALUES`] while none of the fields the values
+	/// derive from has changed, so a connection's requests share one assembled
+	/// set and its information rather than each building and dropping them. Any
+	/// other session is assembled and read on every call.
+	pub(crate) fn attached(&self) -> Attached {
+		let Some(id) = self.id.filter(|_| self.values_are_cacheable()) else {
+			return Attached::of(self.assemble_values());
+		};
+		let slot = &SESSION_VALUES.0[(id.as_u128() as usize) % SESSION_VALUE_SLOTS];
+		if let Some(cached) = slot.lock().as_ref()
+			&& cached.key.matches(self)
+		{
+			return cached.attached.clone();
+		}
+		let attached = Attached::of(self.assemble_values());
+		let cached = Arc::new(CachedValues {
+			key: ValuesKey::of(self),
+			attached: attached.clone(),
+		});
+		*slot.lock() = Some(cached);
+		attached
+	}
+
+	/// Whether the values of this session may be kept in [`SESSION_VALUES`]: it
+	/// carries no `CONTEXT` payload, whose size is not bounded and whose
+	/// equality ignores the order of an array's elements, and its token and
+	/// record-auth data are small. A slot then holds a bounded amount.
+	fn values_are_cacheable(&self) -> bool {
+		self.data.is_none()
+			&& self.rd.as_ref().is_none_or(is_small)
+			&& self.tk.as_ref().is_none_or(is_small)
+	}
+
+	/// Assemble the values [`Self::values`] answers.
+	///
+	/// The `Arc` wraps the *assembled* object, which is rebuilt here, so a
+	/// `CONTEXT` payload is deep-cloned into it each time this runs. See the
+	/// PERFORMANCE note on [`SessionData`].
+	fn assemble_values(&self) -> Arc<[(&'static str, Arc<Value>)]> {
 		use crate::val::convert_public::convert_public_value_to_internal;
 
 		let access = self.ac.as_deref().map(Value::from).unwrap_or(Value::None);
@@ -378,12 +740,12 @@ impl Session {
 			"data", if let Some(v) = self.data.as_ref() => v.internal().clone(),
 		});
 
-		vec![
+		Arc::new([
 			("access", Arc::new(access)),
 			("auth", Arc::new(auth)),
 			("token", Arc::new(token)),
 			("session", Arc::new(session)),
-		]
+		])
 	}
 
 	/// Create a system session for a given level and role
@@ -426,6 +788,8 @@ impl Session {
 			exp: None,
 			variables: Default::default(),
 			redact_volatile_explain_attrs: false,
+			sequences: SequenceSession::default(),
+			temp_tables: TempTableSession::default(),
 		}
 	}
 
@@ -583,6 +947,8 @@ pub(crate) fn restore_session(durable: DurableSession) -> Result<Session> {
 			.map(|(k, v)| Ok((k.into_string(), convert_value_to_public_value(v)?)))
 			.collect::<Result<PublicVariables>>()?,
 		redact_volatile_explain_attrs: durable.redact_volatile_explain_attrs,
+		sequences: SequenceSession::default(),
+		temp_tables: TempTableSession::default(),
 	})
 }
 
@@ -672,6 +1038,27 @@ mod tests {
 
 		let restored = restore_session(decoded).expect("convert back");
 		assert_eq!(original, restored);
+	}
+
+	/// A session's information is read from its `$session` value once, kept
+	/// with its values, and answered for every request of the session while
+	/// the values stand; a change to the session answers fresh information.
+	#[test]
+	fn a_sessions_information_is_read_once_with_its_values() {
+		let mut session = Session::owner().with_ns("ns").with_db("db");
+		session.id = Some(Uuid::from_u128(0x5e55));
+		let first = session.attached();
+		let again = session.attached();
+		assert!(Arc::ptr_eq(&first.info, &again.info), "the information is kept");
+		assert!(Arc::ptr_eq(first.session_value(), again.session_value()));
+		let read = crate::dbs::executor::session_info_of(first.session_value());
+		assert_eq!(format!("{:?}", first.info), format!("{read:?}"));
+		assert!(format!("{:?}", first.info.db).contains("\"db\""), "{:?}", first.info.db);
+
+		let moved = session.with_db("other");
+		let changed = moved.attached();
+		assert!(!Arc::ptr_eq(&first.info, &changed.info));
+		assert!(format!("{:?}", changed.info.db).contains("other"), "{:?}", changed.info.db);
 	}
 
 	/// The `$session` object a session without a `CONTEXT` clause sees is
@@ -794,5 +1181,121 @@ mod tests {
 
 		session.data = None;
 		assert!(snapshot.differs_from(&session));
+	}
+
+	/// What `$session`, `$auth`, `$access` and `$token` read as for `session`.
+	fn read(session: &Session) -> Vec<(&'static str, Value)> {
+		session.values().iter().map(|(name, value)| (*name, (**value).clone())).collect()
+	}
+
+	#[test]
+	fn cached_values_equal_assembled_values() {
+		let session = Session {
+			id: Some(Uuid::from_u128(0xC0FFEE)),
+			..Session::owner().with_ns("app").with_db("app")
+		};
+		let first = read(&session);
+		assert_eq!(first, read(&session), "a repeat is answered the same");
+		let assembled: Vec<_> =
+			session.assemble_values().iter().map(|(n, v)| (*n, (**v).clone())).collect();
+		assert_eq!(first, assembled);
+	}
+
+	#[test]
+	fn cached_values_follow_every_field_of_the_session() {
+		let id = Uuid::from_u128(0xBEEF);
+		let mut session = Session {
+			id: Some(id),
+			..Session::owner().with_ns("a").with_db("b")
+		};
+		let mut seen = vec![read(&session)];
+		let step = |session: &Session, seen: &mut Vec<Vec<(&'static str, Value)>>| {
+			let now = read(session);
+			let fresh: Vec<_> =
+				session.assemble_values().iter().map(|(n, v)| (*n, (**v).clone())).collect();
+			assert_eq!(now, fresh, "a change to the session is never answered stale");
+			assert!(!seen.contains(&now), "the change is visible");
+			seen.push(now);
+		};
+		// USE
+		session.ns = Some("other".to_owned());
+		step(&session, &mut seen);
+		session.db = Some("other".to_owned());
+		step(&session, &mut seen);
+		// signin / authenticate
+		session.ac = Some("account".to_owned());
+		step(&session, &mut seen);
+		session.rd = Some(PublicValue::from_t("user:1".to_owned()));
+		step(&session, &mut seen);
+		session.tk = Some(PublicValue::from_t("token".to_owned()));
+		step(&session, &mut seen);
+		session.exp = Some(1_700_000_000);
+		step(&session, &mut seen);
+		session.ip = Some("127.0.0.1".to_owned());
+		step(&session, &mut seen);
+		session.or = Some("origin".to_owned());
+		step(&session, &mut seen);
+		// invalidate
+		session.rd = None;
+		session.tk = None;
+		session.ac = None;
+		step(&session, &mut seen);
+	}
+
+	#[test]
+	fn a_session_that_takes_another_ones_slot_is_not_answered_its_values() {
+		let one = Session {
+			id: Some(Uuid::from_u128(7)),
+			..Session::owner().with_ns("one").with_db("one")
+		};
+		// The same slot, a different session.
+		let two = Session {
+			id: Some(Uuid::from_u128(7 + SESSION_VALUE_SLOTS as u128)),
+			..Session::owner().with_ns("two").with_db("two")
+		};
+		let (a, b) = (read(&one), read(&two));
+		assert_ne!(a, b);
+		assert_eq!(a, read(&one));
+		assert_eq!(b, read(&two));
+	}
+
+	#[test]
+	fn a_session_with_a_context_payload_is_assembled_every_time() {
+		let payload = |items: &[&str]| {
+			SessionData::new(PublicValue::Array(
+				items.iter().map(|item| PublicValue::from_t((*item).to_owned())).collect(),
+			))
+		};
+		let mut session = Session {
+			id: Some(Uuid::from_u128(0xDA7A)),
+			data: Some(payload(&["acme", "globex"])),
+			..Session::owner()
+		};
+		assert!(!session.values_are_cacheable());
+		let data = |session: &Session| match read(session)
+			.into_iter()
+			.find(|(name, _)| *name == "session")
+		{
+			Some((_, Value::Object(object))) => object.get("data").cloned(),
+			other => panic!("`$session` is an object, not {other:?}"),
+		};
+		let first = data(&session);
+		// The same elements in another order are one payload to `SessionData`, but
+		// a positional read of `$session.data` sees the new order.
+		session.data = Some(payload(&["globex", "acme"]));
+		assert_ne!(first, data(&session));
+	}
+
+	#[test]
+	fn a_large_token_is_not_kept() {
+		let mut session = Session {
+			id: Some(Uuid::from_u128(0xB16)),
+			..Session::owner()
+		};
+		assert!(session.values_are_cacheable());
+		session.tk = Some(PublicValue::Array(
+			(0..SMALL_VALUE_NODES).map(|n| PublicValue::from_t(n as i64)).collect(),
+		));
+		assert!(!session.values_are_cacheable());
 	}
 }

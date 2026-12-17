@@ -116,10 +116,15 @@ fn apply_audience_validation(val: &mut Validation, jwt: &catalog::JwtAccess) {
 /// account of what was wrong with the token stays in the debug log and never
 /// reaches the caller.
 fn decode_claims_unverified(token: &str) -> Result<TokenData<Claims>, AuthError> {
-	jsonwebtoken::dangerous::insecure_decode::<Claims>(token).map_err(|err| {
+	let token_data = jsonwebtoken::dangerous::insecure_decode::<Claims>(token).map_err(|err| {
 		debug!("Error decoding authentication token claims: {err}");
-		err.into()
-	})
+		AuthError::from(err)
+	})?;
+	if token_data.header.crit.is_some() {
+		debug!("Token header contains unsupported critical ('crit') parameters");
+		return Err(AuthError::InvalidAuth);
+	}
+	Ok(token_data)
 }
 
 /// The actor identity for a session authenticated by a non-record access
@@ -866,6 +871,46 @@ async fn token_principal(
 	}
 }
 
+/// Pre-computed Argon2id PHC string used to equalize password verification
+/// work when the root, namespace, or database user, or the namespace or
+/// database that would own it, does not exist. Record and scope signin do not
+/// use it.
+///
+/// The algorithm (`argon2id`), version (`v=19`), cost parameters
+/// (`m=19456,t=2,p=1`), 16-byte salt, and 32-byte tag match
+/// [`Argon2::default`] / [`crate::iam::hash_password`] (pinned by
+/// `dummy_verify_timing_tests`), while the 32-byte tag was drawn uniformly at
+/// random so no plaintext password has a known preimage.
+const DUMMY_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$pPGaZ7nKBfp8Hr2rkkR/MA$2rslRG4n6Ycd+kProqNvxA2rvyUjy+i6fcfXC3A2t7Q";
+
+#[cfg(test)]
+use tokio::task_local;
+
+#[cfg(test)]
+task_local! {
+	static DUMMY_VERIFY_COUNTER: Arc<std::sync::atomic::AtomicUsize>;
+}
+
+/// Runs a dummy Argon2 password verification against [`DUMMY_PASSWORD_HASH`] so
+/// catalog misses in [`verify_root_creds`], [`verify_ns_creds`], and
+/// [`verify_db_creds`] incur the same Argon2 cost as existing users.
+async fn verify_dummy_pass(pass: &str) {
+	#[cfg(test)]
+	let _ = DUMMY_VERIFY_COUNTER.try_with(|counter| {
+		counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+	});
+	let res = verify_pass(pass, DUMMY_PASSWORD_HASH).await;
+	debug_assert!(
+		res.is_ok()
+			|| res
+				.as_ref()
+				.err()
+				.and_then(|e| e.downcast_ref::<AuthError>())
+				.is_some_and(|e| matches!(e, AuthError::InvalidPass)),
+		"DUMMY_PASSWORD_HASH must be a valid PHC string verified by Argon2"
+	);
+}
+
 pub async fn verify_root_creds(
 	ds: &Datastore,
 	user: &str,
@@ -874,17 +919,16 @@ pub async fn verify_root_creds(
 	// Create a new readonly transaction
 	let tx = ds.transaction(Read).await?;
 	// Fetch the specified user from storage
-	let user = catch!(
-		tx,
-		tx.expect_root_user(user).await.map_err(|e| {
-			debug!("Error retrieving user for authentication to root: {e}");
-			anyhow::Error::new(AuthError::InvalidAuth)
-		})
-	);
+	let Some(user) = catch!(tx, tx.get_root_user(user, None).await) else {
+		let _ = tx.cancel().await;
+		debug!("Root user not found during credential verification");
+		verify_dummy_pass(pass).await;
+		return Err(AuthError::InvalidAuth.into());
+	};
 	// Ensure that the transaction is cancelled
 	tx.cancel().await?;
 	// Verify the specified password for the user
-	verify_pass(pass, user.hash.as_ref())?;
+	verify_pass(pass, user.hash.as_ref()).await?;
 	// Clone the cached user object
 	let user = (*user).clone();
 	// Return the verified user object
@@ -904,22 +948,18 @@ pub async fn verify_ns_creds(
 		None => {
 			let _ = tx.cancel().await;
 			debug!("Namespace `{ns}` not found during credential verification");
+			verify_dummy_pass(pass).await;
 			return Err(AuthError::InvalidAuth.into());
 		}
 	};
 
 	// Fetch the specified user from storage
-	let user = catch!(
-		tx,
-		tx.get_ns_user(ns_def.namespace_id, user, None).await.map_err(|e| {
-			debug!("Error retrieving user for authentication to namespace `{ns}`: {e}");
-			anyhow::Error::new(AuthError::InvalidAuth)
-		})
-	);
-	let user = match user {
+	let user = match catch!(tx, tx.get_ns_user(ns_def.namespace_id, user, None).await) {
 		Some(user) => user,
 		None => {
 			let _ = tx.cancel().await;
+			debug!("User not found in namespace `{ns}` during credential verification");
+			verify_dummy_pass(pass).await;
 			return Err(AuthError::InvalidAuth.into());
 		}
 	};
@@ -927,7 +967,7 @@ pub async fn verify_ns_creds(
 	tx.cancel().await?;
 
 	// Verify the specified password for the user
-	verify_pass(pass, user.hash.as_ref())?;
+	verify_pass(pass, user.hash.as_ref()).await?;
 	// Clone the cached user object
 	let user = (*user).clone();
 	// Return the verified user object
@@ -948,34 +988,248 @@ pub async fn verify_db_creds(
 		None => {
 			let _ = tx.cancel().await;
 			debug!("Database `{ns}/{db}` not found during credential verification");
+			verify_dummy_pass(pass).await;
 			return Err(AuthError::InvalidAuth.into());
 		}
 	};
 
 	// Fetch the specified user from storage
-	let user = catch!(
-		tx,
-		tx.get_db_user(db_def.namespace_id, db_def.database_id, user, None).await.map_err(|e| {
-			debug!("Error retrieving user for authentication to database `{ns}/{db}`: {e}");
-			anyhow::Error::new(AuthError::InvalidAuth)
-		})
-	);
-	let user = match user {
-		Some(user) => user,
-		None => {
-			let _ = tx.cancel().await;
-			return Err(AuthError::InvalidAuth.into());
-		}
-	};
+	let user =
+		match catch!(tx, tx.get_db_user(db_def.namespace_id, db_def.database_id, user, None).await)
+		{
+			Some(user) => user,
+			None => {
+				let _ = tx.cancel().await;
+				debug!("User not found in database `{ns}/{db}` during credential verification");
+				verify_dummy_pass(pass).await;
+				return Err(AuthError::InvalidAuth.into());
+			}
+		};
 	// Ensure that the transaction is cancelled
 	tx.cancel().await?;
 
 	// Verify the specified password for the user
-	verify_pass(pass, user.hash.as_ref())?;
+	verify_pass(pass, user.hash.as_ref()).await?;
 	// Clone the cached user object
 	let user = (*user).clone();
 	// Return the verified user object
 	Ok(user)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod dummy_verify_timing_tests {
+	#[cfg(feature = "kv-mem")]
+	use std::borrow::Cow;
+	#[cfg(feature = "kv-mem")]
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	use argon2::Params;
+
+	use super::*;
+
+	#[tokio::test]
+	async fn test_dummy_password_hash_matches_default_user_hash_params() {
+		let dummy = PasswordHash::new(DUMMY_PASSWORD_HASH).unwrap();
+		let real_phc = crate::iam::hash_password("reference-password");
+		let real = PasswordHash::new(&real_phc).unwrap();
+
+		assert_eq!(dummy.algorithm, real.algorithm);
+		assert_eq!(dummy.version, real.version);
+		assert_eq!(dummy.params, real.params);
+		let dummy_params = Params::try_from(&dummy).unwrap();
+		assert_eq!(dummy_params, Params::try_from(&real).unwrap());
+		assert_eq!(dummy_params.m_cost(), Params::DEFAULT_M_COST);
+		assert_eq!(dummy_params.t_cost(), Params::DEFAULT_T_COST);
+		assert_eq!(dummy_params.p_cost(), Params::DEFAULT_P_COST);
+		assert_eq!(dummy_params.output_len(), Some(Params::DEFAULT_OUTPUT_LEN));
+		assert_eq!(dummy.salt.unwrap().as_str().len(), real.salt.unwrap().as_str().len());
+		assert_eq!(dummy.hash.unwrap().len(), real.hash.unwrap().len());
+
+		// Verifying any candidate against `DUMMY_PASSWORD_HASH` must run Argon2
+		// and fail with `AuthError::InvalidPass` rather than a PHC parse error.
+		let err = verify_pass("candidate-password", DUMMY_PASSWORD_HASH).await.unwrap_err();
+		assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidPass)));
+	}
+
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn test_missing_entities_invoke_dummy_argon2_and_return_invalid_auth() {
+		use crate::iam::signin;
+
+		let ds = Datastore::new("memory").await.unwrap();
+		let owner = Session::owner();
+		ds.execute(
+			"DEFINE USER existing_root ON ROOT PASSWORD 'root-secret' ROLES OWNER;
+			 USE NS existing_ns;
+			 DEFINE NAMESPACE existing_ns;
+			 DEFINE USER existing_ns_user ON NAMESPACE PASSWORD 'ns-secret' ROLES OWNER;
+			 USE NS existing_ns DB existing_db;
+			 DEFINE DATABASE existing_db;
+			 DEFINE USER existing_db_user ON DATABASE PASSWORD 'db-secret' ROLES OWNER;",
+			&owner,
+			None,
+		)
+		.await
+		.unwrap();
+
+		// Confirm `DEFINE USER ... PASSWORD` stores a PHC string with the exact
+		// same Argon2 parameters as `DUMMY_PASSWORD_HASH`.
+		{
+			let tx = ds.transaction(Read).await.unwrap();
+			let stored = tx.get_root_user("existing_root", None).await.unwrap().unwrap();
+			tx.cancel().await.unwrap();
+			let stored_phc = PasswordHash::new(&stored.hash).unwrap();
+			let dummy_phc = PasswordHash::new(DUMMY_PASSWORD_HASH).unwrap();
+			assert_eq!(dummy_phc.algorithm, stored_phc.algorithm);
+			assert_eq!(dummy_phc.version, stored_phc.version);
+			assert_eq!(dummy_phc.params, stored_phc.params);
+		}
+
+		let counter = Arc::new(AtomicUsize::new(0));
+		DUMMY_VERIFY_COUNTER
+			.scope(Arc::clone(&counter), async {
+				let mut expected = 0usize;
+
+				// 1. Missing root user
+				let err = verify_root_creds(&ds, "missing_root", "pass").await.unwrap_err();
+				expected += 1;
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+				// 2. Missing namespace in `verify_ns_creds`
+				let err = verify_ns_creds(&ds, "missing_ns", "existing_ns_user", "pass")
+					.await
+					.unwrap_err();
+				expected += 1;
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+				// 3. Existing namespace, missing namespace user in `verify_ns_creds`
+				let err = verify_ns_creds(&ds, "existing_ns", "missing_ns_user", "pass")
+					.await
+					.unwrap_err();
+				expected += 1;
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+				// 4. Missing namespace in `verify_db_creds`
+				let err =
+					verify_db_creds(&ds, "missing_ns", "existing_db", "existing_db_user", "pass")
+						.await
+						.unwrap_err();
+				expected += 1;
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+				// 5. Existing namespace, missing database in `verify_db_creds`
+				let err =
+					verify_db_creds(&ds, "existing_ns", "missing_db", "existing_db_user", "pass")
+						.await
+						.unwrap_err();
+				expected += 1;
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+				// 6. Existing namespace and database, missing database user in `verify_db_creds`
+				let err =
+					verify_db_creds(&ds, "existing_ns", "existing_db", "missing_db_user", "pass")
+						.await
+						.unwrap_err();
+				expected += 1;
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+				// 7. `basic` and `signin` entrypoints also execute dummy Argon2 on misses
+				let mut sess = Session::default();
+				let err =
+					basic(&ds, &mut sess, "missing_root", "pass", None, None).await.unwrap_err();
+				expected += 1;
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+				let err = signin::db_user(
+					&ds,
+					&mut sess,
+					"missing_ns".to_owned(),
+					"missing_db".to_owned(),
+					"missing_user".to_owned(),
+					"pass".to_owned(),
+				)
+				.await
+				.unwrap_err();
+				expected += 1;
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+				// 8. Existing users (both valid and invalid passwords) verify their real hash and
+				//    do NOT invoke the dummy path.
+				verify_root_creds(&ds, "existing_root", "root-secret").await.unwrap();
+				verify_ns_creds(&ds, "existing_ns", "existing_ns_user", "ns-secret").await.unwrap();
+				verify_db_creds(&ds, "existing_ns", "existing_db", "existing_db_user", "db-secret")
+					.await
+					.unwrap();
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+
+				let err = verify_root_creds(&ds, "existing_root", "wrong").await.unwrap_err();
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidPass)));
+				let err = verify_ns_creds(&ds, "existing_ns", "existing_ns_user", "wrong")
+					.await
+					.unwrap_err();
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidPass)));
+				let err =
+					verify_db_creds(&ds, "existing_ns", "existing_db", "existing_db_user", "wrong")
+						.await
+						.unwrap_err();
+				assert!(matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidPass)));
+				assert_eq!(counter.load(Ordering::SeqCst), expected);
+			})
+			.await;
+	}
+
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn test_datastore_errors_propagate_without_dummy_argon2() {
+		use crate::key::KVKey;
+		use crate::key::schema::{NamespaceKey, RootUserKey};
+
+		let ds = Datastore::new("memory").await.unwrap();
+		{
+			let tx = ds.transaction(Write).await.unwrap();
+			tx.set(
+				RootUserKey::new(Cow::Borrowed("corrupt_root")).encode_key().unwrap(),
+				vec![0xff],
+			)
+			.await
+			.unwrap();
+			tx.set(
+				NamespaceKey::new(Cow::Borrowed("corrupt_ns")).encode_key().unwrap(),
+				vec![0xff],
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		let counter = Arc::new(AtomicUsize::new(0));
+		DUMMY_VERIFY_COUNTER
+			.scope(Arc::clone(&counter), async {
+				let err = verify_root_creds(&ds, "corrupt_root", "pass").await.unwrap_err();
+				assert!(!matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+				assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+				let err = verify_ns_creds(&ds, "corrupt_ns", "any_user", "pass").await.unwrap_err();
+				assert!(!matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+				assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+				let err = verify_db_creds(&ds, "corrupt_ns", "any_db", "any_user", "pass")
+					.await
+					.unwrap_err();
+				assert!(!matches!(err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+				assert_eq!(counter.load(Ordering::SeqCst), 0);
+			})
+			.await;
+	}
 }
 
 /// A resolved SCRAM verifier plus the identity needed to establish the session
@@ -1093,7 +1347,28 @@ async fn scram_lookup_inner(
 	Ok(None)
 }
 
-fn verify_pass(pass: &str, hash: &str) -> Result<()> {
+/// Maximum number of Argon2 password verifications allowed to run concurrently.
+///
+/// Argon2id is memory-hard and CPU-intensive, so bounding concurrency before
+/// offloading to `spawn_blocking` prevents concurrent sign-in attempts (for
+/// instance across many client addresses) from occupying Tokio's async worker
+/// threads or spawning an unbounded number of blocking tasks.
+#[cfg(not(target_family = "wasm"))]
+static PASSWORD_VERIFY_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
+	std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(password_verify_permits()));
+
+/// Total number of concurrent password verifications allowed.
+#[cfg(not(target_family = "wasm"))]
+fn password_verify_permits() -> usize {
+	std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4).clamp(1, 8)
+}
+
+/// Longest a password verification waits for a concurrency permit before it is
+/// rejected as busy.
+#[cfg(not(target_family = "wasm"))]
+const PASSWORD_VERIFY_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn verify_pass_sync(pass: &str, hash: &str) -> Result<()> {
 	// Compute the hash and verify the password
 	let hash =
 		PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("Invalid password hash: {}", e))?;
@@ -1102,6 +1377,33 @@ fn verify_pass(pass: &str, hash: &str) -> Result<()> {
 		Ok(_) => Ok(()),
 		_ => Err(anyhow::Error::new(AuthError::InvalidPass)),
 	}
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn verify_pass(pass: &str, hash: &str) -> Result<()> {
+	// Reject malformed PHC strings before acquiring a worker permit or spawning
+	// a blocking task.
+	PasswordHash::new(hash).map_err(|e| anyhow::anyhow!("Invalid password hash: {}", e))?;
+	// Bound the wait for a permit so a flood of sign-in attempts cannot pile up
+	// waiters indefinitely.
+	let permit =
+		tokio::time::timeout(PASSWORD_VERIFY_QUEUE_TIMEOUT, PASSWORD_VERIFY_SEMAPHORE.acquire())
+			.await
+			.map_err(|_| anyhow::anyhow!("Password verification is busy, try again later"))?
+			.map_err(|_| anyhow::anyhow!("Password verification semaphore closed"))?;
+	let pass = pass.to_owned();
+	let hash = hash.to_owned();
+	tokio::task::spawn_blocking(move || {
+		let _permit = permit;
+		verify_pass_sync(&pass, &hash)
+	})
+	.await
+	.map_err(|e| anyhow::anyhow!("Password verification task failed: {e}"))?
+}
+
+#[cfg(target_family = "wasm")]
+async fn verify_pass(pass: &str, hash: &str) -> Result<()> {
+	verify_pass_sync(pass, hash)
 }
 
 /// The key and validation that verify a token issued under `jwt`: the
@@ -1331,7 +1633,13 @@ async fn bearer_grant_subject_in(
 
 fn verify_token(token: &str, key: &DecodingKey, validation: &Validation) -> Result<()> {
 	match decode::<Claims>(token, key, validation) {
-		Ok(_) => Ok(()),
+		Ok(token_data) => {
+			if token_data.header.crit.is_some() {
+				debug!("Error verifying authentication token: unsupported 'crit' header parameter");
+				return Err(anyhow::Error::new(AuthError::InvalidAuth));
+			}
+			Ok(())
+		}
 		Err(err) => {
 			// Only transparently return certain token verification errors
 			if let jsonwebtoken::errors::ErrorKind::ExpiredSignature = err.kind() {
@@ -2234,16 +2542,42 @@ mod tests {
 		}
 	}
 
-	#[test]
-	fn test_verify_pass() {
+	#[tokio::test]
+	async fn test_verify_pass() {
 		let salt = SaltString::generate(&mut OsRng);
 		let hash = Argon2::default().hash_password("test".as_bytes(), &salt).unwrap().to_string();
 
 		// Verify with the matching password
-		verify_pass("test", &hash).unwrap();
+		verify_pass("test", &hash).await.unwrap();
 
 		// Verify with a non matching password
-		assert!(verify_pass("nonmatching", &hash).is_err());
+		assert!(verify_pass("nonmatching", &hash).await.is_err());
+	}
+
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test]
+	async fn test_verify_pass_waits_for_bounded_concurrency_permit() {
+		let salt = SaltString::generate(&mut OsRng);
+		let hash = Argon2::default().hash_password("test".as_bytes(), &salt).unwrap().to_string();
+
+		// Acquire every permit in the password verification semaphore. Waiting for
+		// the full configured count (not the currently free count) keeps this
+		// independent of other tests that hold a permit while it runs.
+		let held =
+			PASSWORD_VERIFY_SEMAPHORE.acquire_many(password_verify_permits() as u32).await.unwrap();
+
+		let hash_clone = hash.clone();
+		let mut task = tokio::spawn(async move { verify_pass("test", &hash_clone).await });
+
+		// While all permits are held, a new password verification must remain pending.
+		tokio::select! {
+			res = &mut task => panic!("verify_pass completed while all permits were held: {res:?}"),
+			_ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+		}
+
+		// Releasing the permits allows the queued verification to proceed and succeed.
+		drop(held);
+		task.await.unwrap().unwrap();
 	}
 
 	#[tokio::test]
@@ -3543,5 +3877,509 @@ mod token_expiry_tests {
 				assert!(exp < claimed_exp(&tk), "user `{user}`: the shorter SESSION duration wins");
 			}
 		}
+	}
+}
+
+/// Regression tests for RFC 7515 JOSE headers carrying non-string custom
+/// parameters (e.g. Clerk's integer `oiat`, booleans, arrays, objects, nulls).
+#[cfg(test)]
+mod non_string_header_tests {
+	use base64::Engine;
+	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+	use chrono::{Duration, Utc};
+	use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+	use serde_json::{Value as JsonValue, json};
+
+	use super::*;
+
+	const RSA_PUBLIC_KEY: &str = r#"-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo
+4lgOEePzNm0tRgeLezV6ffAt0gunVTLw7onLRnrq0/IzW7yWR7QkrmBL7jTKEn5u
++qKhbwKfBstIs+bMY2Zkp18gnTxKLxoS2tFczGkPLPgizskuemMghRniWaoLcyeh
+kd3qqGElvW/VDL5AaWTg0nLVkjRo9z+40RQzuVaE8AkAFmxZzow3x+VJYKdjykkJ
+0iT9wCS0DRTXu269V264Vf/3jvredZiKRkgwlL9xNAwxXFg0x/XFw005UWVRIkdg
+cKWTjpBP2dPwVZ4WWC+9aGVd+Gyn1o0CLelf4rEjGoXbAAEgAqeGUxrcIlbjXfbc
+mwIDAQAB
+-----END PUBLIC KEY-----"#;
+
+	const RSA_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC7VJTUt9Us8cKj
+MzEfYyjiWA4R4/M2bS1GB4t7NXp98C3SC6dVMvDuictGeurT8jNbvJZHtCSuYEvu
+NMoSfm76oqFvAp8Gy0iz5sxjZmSnXyCdPEovGhLa0VzMaQ8s+CLOyS56YyCFGeJZ
+qgtzJ6GR3eqoYSW9b9UMvkBpZODSctWSNGj3P7jRFDO5VoTwCQAWbFnOjDfH5Ulg
+p2PKSQnSJP3AJLQNFNe7br1XbrhV//eO+t51mIpGSDCUv3E0DDFcWDTH9cXDTTlR
+ZVEiR2BwpZOOkE/Z0/BVnhZYL71oZV34bKfWjQIt6V/isSMahdsAASACp4ZTGtwi
+VuNd9tybAgMBAAECggEBAKTmjaS6tkK8BlPXClTQ2vpz/N6uxDeS35mXpqasqskV
+laAidgg/sWqpjXDbXr93otIMLlWsM+X0CqMDgSXKejLS2jx4GDjI1ZTXg++0AMJ8
+sJ74pWzVDOfmCEQ/7wXs3+cbnXhKriO8Z036q92Qc1+N87SI38nkGa0ABH9CN83H
+mQqt4fB7UdHzuIRe/me2PGhIq5ZBzj6h3BpoPGzEP+x3l9YmK8t/1cN0pqI+dQwY
+dgfGjackLu/2qH80MCF7IyQaseZUOJyKrCLtSD/Iixv/hzDEUPfOCjFDgTpzf3cw
+ta8+oE4wHCo1iI1/4TlPkwmXx4qSXtmw4aQPz7IDQvECgYEA8KNThCO2gsC2I9PQ
+DM/8Cw0O983WCDY+oi+7JPiNAJwv5DYBqEZB1QYdj06YD16XlC/HAZMsMku1na2T
+N0driwenQQWzoev3g2S7gRDoS/FCJSI3jJ+kjgtaA7Qmzlgk1TxODN+G1H91HW7t
+0l7VnL27IWyYo2qRRK3jzxqUiPUCgYEAx0oQs2reBQGMVZnApD1jeq7n4MvNLcPv
+t8b/eU9iUv6Y4Mj0Suo/AU8lYZXm8ubbqAlwz2VSVunD2tOplHyMUrtCtObAfVDU
+AhCndKaA9gApgfb3xw1IKbuQ1u4IF1FJl3VtumfQn//LiH1B3rXhcdyo3/vIttEk
+48RakUKClU8CgYEAzV7W3COOlDDcQd935DdtKBFRAPRPAlspQUnzMi5eSHMD/ISL
+DY5IiQHbIH83D4bvXq0X7qQoSBSNP7Dvv3HYuqMhf0DaegrlBuJllFVVq9qPVRnK
+xt1Il2HgxOBvbhOT+9in1BzA+YJ99UzC85O0Qz06A+CmtHEy4aZ2kj5hHjECgYEA
+mNS4+A8Fkss8Js1RieK2LniBxMgmYml3pfVLKGnzmng7H2+cwPLhPIzIuwytXywh
+2bzbsYEfYx3EoEVgMEpPhoarQnYPukrJO4gwE2o5Te6T5mJSZGlQJQj9q4ZB2Dfz
+et6INsK0oG8XVGXSpQvQh3RUYekCZQkBBFcpqWpbIEsCgYAnM3DQf3FJoSnXaMhr
+VBIovic5l0xFkEHskAjFTevO86Fsz1C2aSeRKSqGFoOQ0tmJzBEs1R6KqnHInicD
+TQrKhArgLXX4v3CddjfTRJkFWDbE/CkvKZNOrcf1nhaGCPspRJj2KUkj1Fhl9Cnc
+dn/RsYEONbwQSjIfMPkvxF+8HQ==
+-----END PRIVATE KEY-----"#;
+
+	fn mint_raw_jwt(
+		header_json: &JsonValue,
+		claims_json: &JsonValue,
+		key: &EncodingKey,
+		alg: Algorithm,
+	) -> String {
+		let header_b64 =
+			URL_SAFE_NO_PAD.encode(serde_json::to_vec(header_json).expect("header serializes"));
+		let payload_b64 =
+			URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims_json).expect("claims serialize"));
+		let signing_input = format!("{header_b64}.{payload_b64}");
+		let sig_b64 = jsonwebtoken::crypto::sign(signing_input.as_bytes(), key, alg)
+			.expect("signing succeeds");
+		format!("{signing_input}.{sig_b64}")
+	}
+
+	fn valid_record_claims() -> JsonValue {
+		let now = Utc::now().timestamp();
+		json!({
+			"ns": "test",
+			"db": "test",
+			"ac": "user",
+			"id": "user:alice",
+			"sub": "user_2abc123",
+			"iat": now,
+			"exp": now + 600,
+		})
+	}
+
+	#[tokio::test]
+	async fn rs256_record_access_accepts_non_string_header_extras() {
+		let ds = Datastore::new("memory").await.expect("datastore");
+		let owner = Session::owner().with_ns("test").with_db("test");
+		ds.execute(
+			&format!(
+				"DEFINE ACCESS user ON DATABASE TYPE RECORD WITH JWT ALGORITHM RS256 KEY '{RSA_PUBLIC_KEY}';
+				CREATE user:alice;"
+			),
+			&owner,
+			None,
+		)
+		.await
+		.expect("define access");
+
+		let signing_key = EncodingKey::from_rsa_pem(RSA_PRIVATE_KEY.as_bytes()).expect("rsa key");
+		let claims = valid_record_claims();
+
+		let headers = [
+			json!({"alg": "RS256", "typ": "JWT", "oiat": 1_700_000_000_i64}),
+			json!({"alg": "RS256", "typ": "JWT", "flag": true, "disabled": false}),
+			json!({"alg": "RS256", "typ": "JWT", "ver": 2.5, "opt": null}),
+			json!({"alg": "RS256", "typ": "JWT", "tags": [1, "two", true, null]}),
+			json!({
+				"alg": "RS256",
+				"typ": "JWT",
+				"oiat": 1_700_000_000_i64,
+				"meta": {"nested": {"active": true, "items": [1, 2, 3]}}
+			}),
+		];
+
+		for header_json in &headers {
+			let jwt = mint_raw_jwt(header_json, &claims, &signing_key, Algorithm::RS256);
+			let mut sess = Session::default();
+			token(&ds, &mut sess, &jwt)
+				.await
+				.unwrap_or_else(|e| panic!("header {header_json} should verify, got: {e}"));
+			assert_eq!(sess.au.id(), "user:alice");
+			assert!(sess.au.is_record());
+		}
+
+		// Also verify typed Header.extras round-trip via jsonwebtoken::encode.
+		let mut typed_header = Header::new(Algorithm::RS256);
+		typed_header.extras.insert("oiat", 1_700_000_000_i64);
+		typed_header.extras.insert("verified", true);
+		let typed_claims: Claims = serde_json::from_value(claims).expect("claims deserialize");
+		let encoded = encode(&typed_header, &typed_claims, &signing_key).expect("encode");
+		let mut sess = Session::default();
+		token(&ds, &mut sess, &encoded).await.expect("typed Header.extras verifies");
+		assert_eq!(sess.au.id(), "user:alice");
+	}
+
+	#[tokio::test]
+	async fn record_access_authenticate_clause_accepts_non_string_header_extras() {
+		let ds = Datastore::new("memory").await.expect("datastore");
+		let owner = Session::owner().with_ns("test").with_db("test");
+		ds.execute(
+			&format!(
+				"DEFINE ACCESS user ON DATABASE TYPE RECORD
+					WITH JWT ALGORITHM RS256 KEY '{RSA_PUBLIC_KEY}'
+					AUTHENTICATE (SELECT * FROM ONLY user WHERE external_sub = $token.sub);
+				DEFINE TABLE user SCHEMALESS PERMISSIONS FULL;
+				CREATE user:alice SET external_sub = 'clerk_user_42';"
+			),
+			&owner,
+			None,
+		)
+		.await
+		.expect("define access");
+
+		let signing_key = EncodingKey::from_rsa_pem(RSA_PRIVATE_KEY.as_bytes()).expect("rsa key");
+		let now = Utc::now().timestamp();
+		let claims = json!({
+			"ns": "test",
+			"db": "test",
+			"ac": "user",
+			"sub": "clerk_user_42",
+			"iat": now,
+			"exp": now + 600,
+		});
+		let header = json!({
+			"alg": "RS256",
+			"typ": "JWT",
+			"oiat": 1_700_000_000_i64,
+			"session_v": 2,
+			"features": ["mfa", 1],
+			"ctx": {"org_count": 3, "primary": true}
+		});
+
+		let jwt = mint_raw_jwt(&header, &claims, &signing_key, Algorithm::RS256);
+		let mut sess = Session::default();
+		token(&ds, &mut sess, &jwt).await.expect("record authenticate clause verifies");
+		assert_eq!(sess.au.id(), "user:alice");
+		assert!(sess.au.is_record());
+	}
+
+	#[tokio::test]
+	async fn jwt_access_enforces_audience_and_expiry_with_non_string_headers() {
+		let secret = "hs256-shared-secret";
+		let ds = Datastore::new("memory").await.expect("datastore");
+		let owner = Session::owner().with_ns("test").with_db("test");
+		let res = ds
+			.execute(
+				&format!(
+					"DEFINE ACCESS api ON DATABASE TYPE JWT
+						ALGORITHM HS256 KEY '{secret}'
+						AUDIENCE 'surreal-api';"
+				),
+				&owner,
+				None,
+			)
+			.await
+			.expect("define access");
+		for r in res {
+			r.result.expect("define access statement succeeds");
+		}
+
+		let key = EncodingKey::from_secret(secret.as_bytes());
+		let header = json!({
+			"alg": "HS256",
+			"typ": "JWT",
+			"oiat": 1_700_000_000_i64,
+			"flag": true,
+			"meta": {"tier": 1}
+		});
+		let now = Utc::now().timestamp();
+
+		// Matching audience succeeds.
+		let valid_claims = json!({
+			"ns": "test",
+			"db": "test",
+			"ac": "api",
+			"sub": "svc-1",
+			"aud": "surreal-api",
+			"iat": now,
+			"exp": now + 600,
+		});
+		let ok_jwt = mint_raw_jwt(&header, &valid_claims, &key, Algorithm::HS256);
+		let mut sess = Session::default();
+		token(&ds, &mut sess, &ok_jwt).await.expect("matching audience verifies");
+
+		// Wrong audience is still rejected.
+		let bad_aud_claims = json!({
+			"ns": "test",
+			"db": "test",
+			"ac": "api",
+			"sub": "svc-1",
+			"aud": "other-service",
+			"iat": now,
+			"exp": now + 600,
+		});
+		let bad_aud_jwt = mint_raw_jwt(&header, &bad_aud_claims, &key, Algorithm::HS256);
+		let err = token(&ds, &mut Session::default(), &bad_aud_jwt)
+			.await
+			.expect_err("wrong audience must fail");
+		let AuthError::InvalidAuth = err.downcast().expect("AuthError") else {
+			panic!("expected InvalidAuth");
+		};
+
+		// Expired token is still rejected with ExpiredToken.
+		let expired_claims = json!({
+			"ns": "test",
+			"db": "test",
+			"ac": "api",
+			"sub": "svc-1",
+			"aud": "surreal-api",
+			"iat": now - 1200,
+			"exp": (Utc::now() - Duration::minutes(5)).timestamp(),
+		});
+		let expired_jwt = mint_raw_jwt(&header, &expired_claims, &key, Algorithm::HS256);
+		let err = token(&ds, &mut Session::default(), &expired_jwt)
+			.await
+			.expect_err("expired token must fail");
+		let AuthError::ExpiredToken = err.downcast().expect("AuthError") else {
+			panic!("expected ExpiredToken");
+		};
+	}
+
+	#[tokio::test]
+	async fn tampered_non_string_header_fails_signature_verification() {
+		let ds = Datastore::new("memory").await.expect("datastore");
+		let owner = Session::owner().with_ns("test").with_db("test");
+		ds.execute(
+			&format!(
+				"DEFINE ACCESS user ON DATABASE TYPE RECORD WITH JWT ALGORITHM RS256 KEY '{RSA_PUBLIC_KEY}';
+				CREATE user:alice;"
+			),
+			&owner,
+			None,
+		)
+		.await
+		.expect("define access");
+
+		let signing_key = EncodingKey::from_rsa_pem(RSA_PRIVATE_KEY.as_bytes()).expect("rsa key");
+		let original_header = json!({"alg": "RS256", "typ": "JWT", "oiat": 1_700_000_000_i64});
+		let valid_jwt =
+			mint_raw_jwt(&original_header, &valid_record_claims(), &signing_key, Algorithm::RS256);
+
+		let parts: Vec<&str> = valid_jwt.split('.').collect();
+		assert_eq!(parts.len(), 3);
+		let payload_b64 = parts[1];
+		let sig_b64 = parts[2];
+
+		let tampered_headers = [
+			// Altered integer value
+			json!({"alg": "RS256", "typ": "JWT", "oiat": 1_700_000_001_i64}),
+			// Stripped extra field
+			json!({"alg": "RS256", "typ": "JWT"}),
+			// Coerced integer to string
+			json!({"alg": "RS256", "typ": "JWT", "oiat": "1700000000"}),
+		];
+
+		for tampered in &tampered_headers {
+			let tampered_b64 =
+				URL_SAFE_NO_PAD.encode(serde_json::to_vec(tampered).expect("header serializes"));
+			let forged = format!("{tampered_b64}.{payload_b64}.{sig_b64}");
+			let err = token(&ds, &mut Session::default(), &forged)
+				.await
+				.expect_err("tampered header must fail signature verification");
+			let AuthError::InvalidAuth = err.downcast().expect("AuthError") else {
+				panic!("expected InvalidAuth for tampered header {tampered}");
+			};
+		}
+	}
+
+	#[tokio::test]
+	async fn invalid_standard_or_critical_headers_are_rejected() {
+		let ds = Datastore::new("memory").await.expect("datastore");
+		let owner = Session::owner().with_ns("test").with_db("test");
+		ds.execute(
+			&format!(
+				"DEFINE ACCESS user ON DATABASE TYPE RECORD WITH JWT ALGORITHM RS256 KEY '{RSA_PUBLIC_KEY}';
+				CREATE user:alice;"
+			),
+			&owner,
+			None,
+		)
+		.await
+		.expect("define access");
+
+		let signing_key = EncodingKey::from_rsa_pem(RSA_PRIVATE_KEY.as_bytes()).expect("rsa key");
+		let claims = valid_record_claims();
+
+		// Validly signed tokens carrying RFC 7515 `crit` headers must be rejected
+		// because SurrealDB does not implement any critical JWS extensions.
+		for crit_header in [
+			json!({"alg": "RS256", "typ": "JWT", "oiat": 1_700_000_000_i64, "crit": ["oiat"]}),
+			json!({"alg": "RS256", "typ": "JWT", "crit": []}),
+		] {
+			let jwt = mint_raw_jwt(&crit_header, &claims, &signing_key, Algorithm::RS256);
+			let err = token(&ds, &mut Session::default(), &jwt)
+				.await
+				.expect_err("critical header extension must be rejected");
+			let AuthError::InvalidAuth = err.downcast().expect("AuthError") else {
+				panic!("expected InvalidAuth");
+			};
+		}
+
+		// Standard RFC 7515 fields with wrong JSON types or `alg: "none"` must be rejected.
+		let payload_b64 =
+			URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("claims serialize"));
+		for bad_header in [
+			json!({"alg": "none", "typ": "JWT", "oiat": 1_700_000_000_i64}),
+			json!({"alg": 256, "typ": "JWT"}),
+			json!({"alg": "RS256", "typ": 123}),
+			json!({"alg": "RS256", "typ": "JWT", "kid": 123}),
+			json!({"alg": "RS256", "typ": "JWT", "crit": 123}),
+		] {
+			let header_b64 =
+				URL_SAFE_NO_PAD.encode(serde_json::to_vec(&bad_header).expect("header serializes"));
+			let forged = format!("{header_b64}.{payload_b64}.");
+			let err = token(&ds, &mut Session::default(), &forged)
+				.await
+				.expect_err("malformed standard header field must be rejected");
+			let AuthError::InvalidAuth = err.downcast().expect("AuthError") else {
+				panic!("expected InvalidAuth");
+			};
+		}
+	}
+
+	#[test]
+	fn verify_token_rejects_critical_header_after_signature_check() {
+		let signing_key = EncodingKey::from_rsa_pem(RSA_PRIVATE_KEY.as_bytes()).expect("rsa key");
+		let decoding_key = DecodingKey::from_rsa_pem(RSA_PUBLIC_KEY.as_bytes()).expect("rsa key");
+		let validation = Validation::new(Algorithm::RS256);
+		let claims = valid_record_claims();
+
+		// A validly signed token without `crit` verifies.
+		let plain = mint_raw_jwt(
+			&json!({"alg": "RS256", "typ": "JWT"}),
+			&claims,
+			&signing_key,
+			Algorithm::RS256,
+		);
+		verify_token(&plain, &decoding_key, &validation).expect("plain token verifies");
+
+		// The same token with any `crit` header is refused by `verify_token` itself.
+		for crit_header in [
+			json!({"alg": "RS256", "typ": "JWT", "oiat": 1_700_000_000_i64, "crit": ["oiat"]}),
+			json!({"alg": "RS256", "typ": "JWT", "crit": []}),
+		] {
+			let jwt = mint_raw_jwt(&crit_header, &claims, &signing_key, Algorithm::RS256);
+			let err = verify_token(&jwt, &decoding_key, &validation)
+				.expect_err("critical header extension must be rejected");
+			let AuthError::InvalidAuth = err.downcast().expect("AuthError") else {
+				panic!("expected InvalidAuth");
+			};
+		}
+	}
+
+	#[cfg(feature = "jwks")]
+	#[tokio::test]
+	async fn jwks_record_access_accepts_non_string_header_extras_and_rejects_tampering() {
+		use std::str::FromStr;
+
+		use jsonwebtoken::jwk::Jwk;
+		use rand::distr::{Alphanumeric, SampleString};
+		use wiremock::matchers::{method, path};
+		use wiremock::{Mock, MockServer, ResponseTemplate};
+
+		use crate::dbs::capabilities::{Capabilities, NetTarget, Targets};
+
+		let signing_key = EncodingKey::from_rsa_pem(RSA_PRIVATE_KEY.as_bytes()).expect("rsa key");
+		let mut rsa_jwk =
+			Jwk::from_encoding_key(&signing_key, Algorithm::RS256).expect("jwk from rsa key");
+		rsa_jwk.common.key_id = Some("clerk-key-1".to_string());
+
+		// Include an unrelated unknown-kty key alongside the RSA key to verify
+		// jsonwebtoken 11's lenient JwkSet deserialization plus strict rejection
+		// if a token actually selects the unsupported key.
+		let jwks_body = json!({
+			"keys": [
+				rsa_jwk,
+				{
+					"kty": "CUSTOM_UNKNOWN",
+					"kid": "unsupported-key",
+					"custom_param": 42
+				}
+			]
+		});
+
+		let jwks_path = format!("{}/jwks.json", Alphanumeric.sample_string(&mut rand::rng(), 8));
+		let mock_server = MockServer::start().await;
+		Mock::given(method("GET"))
+			.and(path(&jwks_path))
+			.respond_with(ResponseTemplate::new(200).set_body_json(jwks_body))
+			.expect(1)
+			.mount(&mock_server)
+			.await;
+		let server_url = mock_server.uri();
+
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::default().with_network_targets(
+				Targets::<NetTarget>::Some(
+					[NetTarget::from_str("127.0.0.1").expect("net target")].into(),
+				),
+			))
+			.build_with_path("memory")
+			.await
+			.expect("datastore");
+
+		let owner = Session::owner().with_ns("test").with_db("test");
+		ds.execute(
+			&format!(
+				"DEFINE ACCESS user ON DATABASE TYPE RECORD WITH JWT URL '{server_url}/{jwks_path}';
+				CREATE user:alice;"
+			),
+			&owner,
+			None,
+		)
+		.await
+		.expect("define jwks access");
+
+		let claims = valid_record_claims();
+		let header = json!({
+			"alg": "RS256",
+			"typ": "JWT",
+			"kid": "clerk-key-1",
+			"oiat": 1_700_000_000_i64,
+			"active": true,
+			"meta": {"arr": [1, 2], "null_field": null}
+		});
+		let jwt = mint_raw_jwt(&header, &claims, &signing_key, Algorithm::RS256);
+
+		let mut sess = Session::default();
+		token(&ds, &mut sess, &jwt).await.expect("jwks token with non-string header verifies");
+		assert_eq!(sess.au.id(), "user:alice");
+		assert!(sess.au.is_record());
+
+		// Tampering with `oiat` invalidates the RS256 signature.
+		let parts: Vec<&str> = jwt.split('.').collect();
+		let tampered_header = URL_SAFE_NO_PAD.encode(
+			serde_json::to_vec(&json!({
+				"alg": "RS256",
+				"typ": "JWT",
+				"kid": "clerk-key-1",
+				"oiat": 1_700_000_001_i64,
+				"active": true,
+				"meta": {"arr": [1, 2], "null_field": null}
+			}))
+			.expect("serialize tampered header"),
+		);
+		let forged = format!("{tampered_header}.{}.{}", parts[1], parts[2]);
+		assert!(
+			token(&ds, &mut Session::default(), &forged).await.is_err(),
+			"tampered JWKS header must fail signature verification"
+		);
+
+		// Referencing the unsupported key type in the cached JWKS must fail cleanly.
+		let unsupported_header = json!({
+			"alg": "RS256",
+			"typ": "JWT",
+			"kid": "unsupported-key",
+			"oiat": 1_700_000_000_i64
+		});
+		let unsupported_jwt =
+			mint_raw_jwt(&unsupported_header, &claims, &signing_key, Algorithm::RS256);
+		assert!(
+			token(&ds, &mut Session::default(), &unsupported_jwt).await.is_err(),
+			"token selecting an unsupported JWK key type must be rejected"
+		);
 	}
 }

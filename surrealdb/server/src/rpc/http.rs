@@ -262,13 +262,18 @@ impl Http {
 		let rid = Uuid::new_v4();
 		let private = self.register_private_session(rid, session);
 		let start = Instant::now();
-		let result = match RpcProtocol::dispatch(self, txn, rid, Some(id), method, params).await {
-			Ok(result) => self
-				.settle(id, &request.au, stored, before, method, &private, start)
-				.await
-				.map(|()| result),
-			Err(err) => Err(err),
-		};
+		let query_deadline =
+			surrealdb_core::ctx::QueryDeadline::from_optional_timeout(self.kvs.query_timeout());
+		let result = surrealdb_core::ctx::QueryDeadline::scope(query_deadline, async {
+			match RpcProtocol::dispatch(self, txn, rid, Some(id), method, params).await {
+				Ok(result) => self
+					.settle(id, &request.au, stored, before, method, &private, start)
+					.await
+					.map(|()| result),
+				Err(err) => Err(err),
+			}
+		})
+		.await;
 		// Recorded once the response is settled, so a request whose changes
 		// could not be stored is observed as the failure the client receives.
 		RpcProtocol::record_completion(self, rid, method, start, &result).await;
@@ -339,14 +344,21 @@ impl Http {
 				"The request-private copy of session {id} was removed while the request ran"
 			)));
 		};
-		let budget = self
-			.kvs
-			.query_timeout()
-			.filter(|_| {
-				!method.is_transaction_control()
-					&& !matches!(method, Method::Signup | Method::Signin | Method::Refresh)
-			})
-			.map(|timeout| (timeout, timeout.saturating_sub(start.elapsed())));
+		let bounded = !method.is_transaction_control()
+			&& !matches!(method, Method::Signup | Method::Signin | Method::Refresh);
+		let budget = if bounded {
+			match surrealdb_core::ctx::QueryDeadline::current() {
+				Some(qd) => qd.get().map(|(at, timeout)| {
+					(timeout, at.saturating_duration_since(web_time::Instant::now()))
+				}),
+				None => self
+					.kvs
+					.query_timeout()
+					.map(|timeout| (timeout, timeout.saturating_sub(start.elapsed()))),
+			}
+		} else {
+			None
+		};
 		if after == before {
 			let slide = self.refresh(id, stored);
 			match budget {
@@ -711,6 +723,8 @@ fn renews_authentication(before: &Session, after: &Session) -> bool {
 		db,
 		variables,
 		redact_volatile_explain_attrs,
+		sequences: _,
+		temp_tables: _,
 	} = after;
 	after != before
 		&& same_identity(before, after)
@@ -766,6 +780,8 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		exp,
 		variables,
 		redact_volatile_explain_attrs,
+		sequences,
+		temp_tables,
 	} = ours;
 	let Session {
 		au: their_au,
@@ -782,6 +798,8 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		exp: their_exp,
 		variables: their_variables,
 		redact_volatile_explain_attrs: their_redact_volatile_explain_attrs,
+		sequences: _,
+		temp_tables: _,
 	} = theirs;
 	let auth_changed = au != before.au
 		|| ac != before.ac
@@ -847,6 +865,8 @@ fn merge_session_changes(before: &Session, ours: Session, theirs: Session) -> Se
 		} else {
 			their_redact_volatile_explain_attrs
 		},
+		sequences,
+		temp_tables,
 	}
 }
 
@@ -1902,5 +1922,53 @@ mod tests {
 			merged.variables,
 			variables(&[("kept", "0"), ("ours_new", "1"), ("theirs_new", "2")])
 		);
+	}
+
+	#[tokio::test]
+	async fn alter_system_query_timeout_updates_running_rpc_request_and_settle_budget() {
+		let ds = mem_ds().await;
+		let sid = Uuid::new_v4();
+		store_owner_session(&ds, sid).await;
+		let rpc = http(&ds);
+
+		// 1. Arming `QUERY_TIMEOUT` mid-query aborts subsequent statements in the
+		// same RPC `query` call and returns structured per-statement results.
+		let res =
+			owner_call(&rpc, sid, Method::Query, &["ALTER SYSTEM QUERY_TIMEOUT 20ms; SLEEP 5s;"])
+				.await
+				.expect("RPC query returns per-statement results");
+		let DbResult::Query(results) = res else {
+			panic!("expected DbResult::Query, got {res:?}");
+		};
+		assert_eq!(results.len(), 2);
+		assert_eq!(results[0].result, Ok(Value::None));
+		assert_eq!(
+			results[1].result.as_ref().expect_err("SLEEP must time out").to_string(),
+			"The query was not executed because it exceeded the timeout: 20ms"
+		);
+
+		// 2. Starting an attached RPC `query` under that 20ms timeout with a
+		// low-TTL session and running `ALTER SYSTEM DROP QUERY_TIMEOUT; SLEEP 100ms;`
+		// clears both the dispatch guard and `settle`'s TTL-slide budget so the
+		// session's expiry is refreshed past a full TTL.
+		let mut low_ttl = Session::owner().with_ns("app").with_db("app");
+		low_ttl.id = Some(sid);
+		ds.persist_rpc_session(sid, &low_ttl, TTL / 2).await.expect("persist succeeds");
+		let floor = now_ms() + TTL.as_millis() as u64;
+		let res = owner_call(
+			&rpc,
+			sid,
+			Method::Query,
+			&["ALTER SYSTEM DROP QUERY_TIMEOUT; SLEEP 100ms; RETURN 'yes';"],
+		)
+		.await
+		.expect("dropping QUERY_TIMEOUT in-request must clear dispatch and settle deadlines");
+		let DbResult::Query(results) = res else {
+			panic!("expected DbResult::Query, got {res:?}");
+		};
+		assert_eq!(results.len(), 3);
+		assert_eq!(results[2].result, Ok(Value::String("yes".to_owned())));
+		let (_, refreshed) = stored(&ds, sid).await.expect("session remains stored");
+		assert!(refreshed.expires_at() > floor, "{} <= {floor}", refreshed.expires_at());
 	}
 }

@@ -22,10 +22,13 @@ use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::cnf::DEFAULT_DURABLE_SESSION_TTL;
 #[cfg(feature = "graphql")]
 use crate::cnf::GRAPHQL_SUBSCRIPTION_CHANNEL_CAPACITY;
+use crate::cnf::{DEFAULT_DURABLE_SESSION_TTL, NET_MAX_CONCURRENT_REQUESTS};
 use crate::rpc::websocket::Websocket;
+pub use crate::rpc::websocket::{
+	WebsocketCloseReason, WebsocketConfig, WebsocketLimiter, WebsocketPermit, WebsocketRejectReason,
+};
 
 static CONN_CLOSED_ERR: &str = "Connection closed normally";
 /// A type alias for an RPC Connection
@@ -65,8 +68,15 @@ pub struct RpcState {
 	/// when `SURREAL_METRICS_ENABLED=false` so the byte counter path is
 	/// entirely inert for unconfigured deployments.
 	pub metrics_observer: Option<Arc<crate::observe::metrics::MetricsObserver>>,
+	/// Shared WebSocket connection cap and keepalive/idle runtime settings.
+	pub websocket_limiter: Arc<WebsocketLimiter>,
+	/// Node-wide semaphore bounding the number of concurrently executing RPC
+	/// requests across upgraded WebSocket connections.
+	pub request_permits: Arc<tokio::sync::Semaphore>,
 	#[cfg(feature = "graphql")]
 	pub(crate) notification_router: Arc<NotificationRouter>,
+	/// The keyspace exports the HTTP routes start, which run past any request.
+	pub(crate) kvexports: crate::ntw::kvexport::Shutdown,
 }
 
 impl RpcState {
@@ -101,12 +111,36 @@ impl RpcState {
 				durable_session_ttl,
 			)),
 			grpc: Arc::new(crate::rpc::grpc::Grpc::new(datastore, metrics_observer.clone())),
+			websocket_limiter: Arc::new(WebsocketLimiter::from_env(metrics_observer.clone())),
 			metrics_observer,
+			request_permits: Arc::new(tokio::sync::Semaphore::new(
+				(*NET_MAX_CONCURRENT_REQUESTS).clamp(1, tokio::sync::Semaphore::MAX_PERMITS),
+			)),
 			#[cfg(feature = "graphql")]
 			notification_router: Arc::new(NotificationRouter::new(
 				*GRAPHQL_SUBSCRIPTION_CHANNEL_CAPACITY,
 			)),
+			kvexports: crate::ntw::kvexport::Shutdown::default(),
 		}
+	}
+
+	/// Ends the background work the HTTP routes started that outlives a
+	/// request, a keyspace export to object storage, and waits for it to release
+	/// its snapshot of the datastore, abort its upload and remove what it wrote.
+	///
+	/// The wait is bounded by each export's wind-down window, and no export
+	/// starts once this has been called. Call it before the datastore is shut
+	/// down. A router extracted from a [`SurrealRouter`](crate::ntw::SurrealRouter)
+	/// keeps this state, so an embedder holds on to
+	/// [`SurrealRouter::rpc_state`](crate::ntw::SurrealRouter::rpc_state) to call it.
+	pub async fn wind_down_background(&self) {
+		self.kvexports.wind_down().await;
+	}
+}
+
+impl axum::extract::FromRef<Arc<RpcState>> for crate::ntw::kvexport::Shutdown {
+	fn from_ref(state: &Arc<RpcState>) -> Self {
+		state.kvexports.clone()
 	}
 }
 
@@ -143,7 +177,8 @@ pub async fn dispatch_live_notification(notification: Notification, state: Arc<R
 	// before the frame is sent, so a second notification for the same id cannot decrement the
 	// gauge twice, and the labels come from the entry itself so the gauge stays balanced
 	// against the registration that incremented it.
-	let live_query = if notification.action == Action::Killed {
+	let killed = notification.action == Action::Killed;
+	let live_query = if killed {
 		let entry = state.live_queries.write().await.remove(&notification.id);
 		if let Some(entry) = entry.as_ref()
 			&& let Some(obs) = state.metrics_observer.as_ref()
@@ -157,6 +192,9 @@ pub async fn dispatch_live_notification(notification: Notification, state: Arc<R
 	if let Some(entry) = live_query
 		&& let Some(rpc) = state.web_sockets.read().await.get(&entry.websocket_id).cloned()
 	{
+		if killed {
+			rpc.on_live_queries_removed(1);
+		}
 		// Hide the connection's implicit session UUID from the client: when a LIVE query was
 		// registered without an explicit session_id it resolves to `rpc.id`, which is an
 		// internal connection identifier the client never supplied.
