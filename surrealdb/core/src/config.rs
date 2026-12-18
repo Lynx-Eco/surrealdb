@@ -210,6 +210,9 @@ mod tests {
 
 		let c: DatastoreConfig = map_with("datastore_cache_size", "7").load();
 		assert_eq!(c.datastore_cache_size, 7);
+		let c: DatastoreConfig = map_with("catalog_cache_bytes", "7").load();
+		assert_eq!(c.catalog_cache_bytes, Some(7));
+		assert_eq!(DatastoreConfig::default().catalog_cache_bytes, None);
 		let c: DatastoreConfig = map_with("export_batch_size", "7").load();
 		assert_eq!(c.export_batch_size, 7);
 		let c: DatastoreConfig = map_with("live_query_engine", "router").load();
@@ -247,6 +250,11 @@ mod tests {
 		// Read as milliseconds.
 		let c: ScriptConfig = map_with("scripting_max_time_limit", "7").load();
 		assert_eq!(c.scripting_max_time_limit, std::time::Duration::from_millis(7));
+		#[cfg(feature = "http")]
+		{
+			let c: ScriptConfig = map_with("scripting_max_fetch_response_bytes", "7").load();
+			assert_eq!(c.max_fetch_response_bytes, 7);
+		}
 	}
 
 	#[cfg(feature = "surrealism")]

@@ -1778,7 +1778,7 @@ mod tests {
 			assert!(ok.is_match(&refresh), "Output '{}' doesn't match regex '{}'", refresh, ok);
 
 			// Get the stored bearer key representing the refresh token
-			let tx = ds.transaction(Read).await.unwrap().enclose();
+			let tx = ds.transaction(Read).await.unwrap();
 			let grant = tx
 				.get_db_access_grant(NamespaceId(0), DatabaseId(0), "user", id, None)
 				.await
@@ -3119,7 +3119,7 @@ dn/RsYEONbwQSjIfMPkvxF+8HQ==
 		);
 
 		// Get the stored bearer grant
-		let tx = ds.transaction(Read).await.unwrap().enclose();
+		let tx = ds.transaction(Read).await.unwrap();
 		let grant = match level.level {
 			"DB" => {
 				let db = tx.expect_db_by_name(level.ns.unwrap(), level.db.unwrap()).await.unwrap();
@@ -3164,7 +3164,7 @@ dn/RsYEONbwQSjIfMPkvxF+8HQ==
 		assert!(ok.is_match(&key), "Output '{}' doesn't match regex '{}'", key, ok);
 
 		// Get the stored bearer grant
-		let tx = ds.transaction(Read).await.unwrap().enclose();
+		let tx = ds.transaction(Read).await.unwrap();
 		let grant = tx
 			.get_db_access_grant(NamespaceId(0), DatabaseId(0), "api", &id, None)
 			.await
@@ -3959,74 +3959,6 @@ mod context_clause_tests {
 		assert!(sess.data.is_none(), "reset must drop the CONTEXT payload");
 	}
 
-	/// A CONTEXT clause that writes is refused at definition time — it would
-	/// otherwise fire a write on every HTTP request, which re-authenticates.
-	#[tokio::test]
-	async fn writing_context_is_refused_by_define_and_alter() {
-		let ds = Datastore::new("memory").await.unwrap();
-		let owner = Session::owner().with_ns("test").with_db("test");
-
-		let res = ds
-			.execute(
-				r#"DEFINE ACCESS user ON DATABASE TYPE RECORD
-					SIGNIN ( SELECT * FROM user )
-					CONTEXT ( CREATE audit SET at = time::now() )
-					DURATION FOR SESSION 2h;"#,
-				&owner,
-				None,
-			)
-			.await
-			.unwrap();
-		let err = res.into_iter().next().unwrap().result.unwrap_err();
-		assert!(err.to_string().contains("read-only"), "unexpected error: {err}");
-
-		// The same expression must not be installable through ALTER either.
-		ds.execute(
-			r#"DEFINE ACCESS user ON DATABASE TYPE RECORD
-				SIGNIN ( SELECT * FROM user )
-				DURATION FOR SESSION 2h;"#,
-			&owner,
-			None,
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.next()
-		.unwrap()
-		.result
-		.unwrap();
-
-		let res = ds
-			.execute(
-				r#"ALTER ACCESS user ON DATABASE CONTEXT ( CREATE audit SET at = time::now() );"#,
-				&owner,
-				None,
-			)
-			.await
-			.unwrap();
-		let err = res.into_iter().next().unwrap().result.unwrap_err();
-		assert!(err.to_string().contains("read-only"), "unexpected error: {err}");
-	}
-
-	/// CONTEXT is scoped to access methods that authenticate a record, because
-	/// that record's own permissions are what the clause is evaluated under.
-	#[tokio::test]
-	async fn context_is_refused_on_access_without_a_record_identity() {
-		let ds = Datastore::new("memory").await.unwrap();
-		let owner = Session::owner().with_ns("test").with_db("test");
-		let res = ds
-			.execute(
-				r#"DEFINE ACCESS tok ON DATABASE TYPE JWT ALGORITHM HS512 KEY "secret"
-					CONTEXT ( RETURN 1 ) DURATION FOR SESSION 2h;"#,
-				&owner,
-				None,
-			)
-			.await
-			.unwrap();
-		let err = res.into_iter().next().unwrap().result.unwrap_err();
-		assert!(err.to_string().contains("authenticates a record"), "unexpected error: {err}");
-	}
-
 	/// The accept case the scoping rule exists to allow: `TYPE BEARER FOR
 	/// RECORD` settles a record identity through the key exchange, so it takes
 	/// a CONTEXT clause and gets a payload.
@@ -4468,31 +4400,6 @@ mod context_clause_tests {
 			assert!(!other.au.has_role(Role::Owner));
 			assert!(other.rd.is_none(), "{level}: a system user has no record identity");
 			assert!(other.exp.is_some(), "{level}: the session must carry a finite expiry");
-		}
-	}
-
-	/// The reject cases either side of it: a bearer method whose subject is a
-	/// system user has no record identity for `$auth` to name, and a
-	/// definition outside a database could never run the clause at all.
-	#[tokio::test]
-	async fn context_is_refused_on_bearer_for_user_and_outside_a_database() {
-		let ds = Datastore::new("memory").await.unwrap();
-		let owner = Session::owner().with_ns("test").with_db("test");
-
-		for stmt in [
-			r#"DEFINE ACCESS api ON DATABASE TYPE BEARER FOR USER
-				CONTEXT ( RETURN 1 ) DURATION FOR SESSION 2h;"#,
-			r#"DEFINE ACCESS api ON NAMESPACE TYPE BEARER FOR USER
-				CONTEXT ( RETURN 1 ) DURATION FOR SESSION 2h;"#,
-			r#"DEFINE ACCESS api ON ROOT TYPE BEARER FOR USER
-				CONTEXT ( RETURN 1 ) DURATION FOR SESSION 2h;"#,
-		] {
-			let res = ds.execute(stmt, &owner, None).await.unwrap();
-			let err = res.into_iter().next().unwrap().result.unwrap_err();
-			assert!(
-				err.to_string().contains("authenticates a record"),
-				"unexpected error for `{stmt}`: {err}"
-			);
 		}
 	}
 

@@ -78,7 +78,8 @@ temp-dir.workspace = true
 # The allocator and lease tests need a real transaction, so they open one
 # against an in-memory backend. Nothing in the library selects a backend.
 surrealdb-kvs-any = { workspace = true, features = ["kv-mem"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+# The abandoned-commit settle tests pause time over the 30 s settle.
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

@@ -8,8 +8,9 @@ mod broker;
 mod capture;
 pub mod executor;
 pub(crate) mod live_recheck;
-mod observe_ctx;
+pub(crate) mod observe_ctx;
 mod options;
+pub(crate) mod request_writer;
 mod session;
 mod sort_error;
 mod statement;
@@ -34,7 +35,8 @@ pub(crate) use self::capture::ParameterCapturePass;
 pub(crate) use self::executor::Executor;
 pub(crate) use self::options::{Force, NoWriteFrame, Options};
 pub use self::session::{
-	AuthPrincipalSnapshot, Session, SessionData, StoredRpcSession, complete_credential,
+	AuthPrincipalSnapshot, SequenceSession, Session, SessionData, StoredRpcSession, TempOnCommit,
+	TempTableEntry, TempTableSession, complete_credential,
 };
 pub(crate) use self::session::{durable_session, restore_session};
 pub(crate) use self::sort_error::SortError;
@@ -53,9 +55,11 @@ mod catalog_boundary_test;
 #[cfg(all(test, feature = "kv-mem"))]
 mod definer_rights_test;
 #[cfg(all(test, feature = "kv-mem"))]
+mod let_memory_test;
+#[cfg(all(test, feature = "kv-mem"))]
 mod live_notification_test;
 #[cfg(all(test, feature = "kv-mem"))]
-mod nested_matches_parity_test;
+mod live_queue_bound_test;
 #[cfg(test)]
 mod read_only_test;
 #[cfg(all(test, feature = "kv-mem"))]

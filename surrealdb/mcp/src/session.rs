@@ -279,6 +279,37 @@ impl McpSession {
 		&self.ds
 	}
 
+	/// Check whether the namespace `ns` exists in the catalog under the
+	/// configured [`McpConfig::query_timeout`].
+	pub(crate) async fn namespace_exists(
+		&self,
+		ns: &str,
+	) -> std::result::Result<bool, surrealdb_types::Error> {
+		let fut = self.ds.namespace_exists(ns);
+		match self.config.query_timeout {
+			Some(dur) => match tokio::time::timeout(dur, fut).await {
+				Ok(inner) => inner,
+				Err(_elapsed) => {
+					tracing::warn!(
+						target: "surrealdb::mcp",
+						timeout_secs = dur.as_secs(),
+						"MCP query exceeded the configured timeout"
+					);
+					Err(surrealdb_types::Error::query(
+						format!(
+							"MCP query exceeded the {}s timeout (set SURREAL_MCP_QUERY_TIMEOUT_SECS=0 to disable)",
+							dur.as_secs()
+						),
+						surrealdb_types::QueryError::TimedOut {
+							duration: dur,
+						},
+					))
+				}
+			},
+			None => fut.await,
+		}
+	}
+
 	/// Execute a closure against the current session for callers that need
 	/// to inspect auth state without mutating anything.
 	pub async fn with_session<R>(&self, f: impl FnOnce(&Session) -> R) -> R {

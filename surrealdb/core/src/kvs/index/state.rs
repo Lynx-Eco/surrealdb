@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -185,23 +186,116 @@ pub(super) fn is_condition_not_met(err: &anyhow::Error) -> bool {
 	matches!(storage_error(err), Some(KvsError::TransactionConditionNotMet))
 }
 
+// LYNX PATCH (memory plan b5, #20): a published build's keeper on a store
+// this process writes alone commits no heartbeat.
+/// The owners of `Online` generations whose keeper runs in this process
+/// without heartbeating its ownership, as it does on a store this process
+/// writes alone, with how many keepers name each.
+///
+/// Nothing outside this process judges the lease of an owner on such a store,
+/// and this process judges an owner kept here by a live keeper as live
+/// whatever its heartbeat's age ([`online_owner_lapsed`],
+/// [`uncommitted_build_lapsed`]): its keeper stops only with its statement's
+/// transaction, with the build, or with the process, and the guard
+/// ([`UnbeatenKeeper`]) leaves the set with it. An owner left by a process that
+/// stopped is not in this process's set, so its lapse is judged by its lease.
+static UNBEATEN_KEEPERS: std::sync::Mutex<std::collections::BTreeMap<uuid::Uuid, usize>> =
+	std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Keeps `owner` in the set of owners kept here without heartbeat until it is
+/// dropped ([`keep_unbeaten`]).
+pub(super) struct UnbeatenKeeper(uuid::Uuid);
+
+/// Count `owner` as kept by a live keeper of this process that commits no
+/// heartbeat, until the returned guard is dropped.
+pub(super) fn keep_unbeaten(owner: uuid::Uuid) -> UnbeatenKeeper {
+	let mut kept = UNBEATEN_KEEPERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+	*kept.entry(owner).or_insert(0) += 1;
+	UnbeatenKeeper(owner)
+}
+
+impl Drop for UnbeatenKeeper {
+	fn drop(&mut self) {
+		let mut kept = UNBEATEN_KEEPERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if let Some(count) = kept.get_mut(&self.0) {
+			*count -= 1;
+			if *count == 0 {
+				kept.remove(&self.0);
+			}
+		}
+	}
+}
+
+/// Whether `owner` is kept by a live keeper of this process that commits no
+/// heartbeat ([`keep_unbeaten`]).
+fn kept_here_unbeaten(owner: Option<uuid::Uuid>) -> bool {
+	owner.is_some_and(|owner| {
+		UNBEATEN_KEEPERS
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.contains_key(&owner)
+	})
+}
+
 pub(super) fn build_owner_expired(state: &IndexBuildState, now: DateTime<Utc>) -> bool {
 	state.owner_heartbeat_at.unwrap_or(state.updated_at)
 		+ chrono::Duration::seconds(BUILD_OWNER_LEASE_SECS)
 		<= now
 }
 
-/// Whether a builder may claim the build `state` names, as a takeover of its
-/// generation: it names no owner, or its owner's lease has lapsed by `now`.
+/// The instant from which this datastore has been the only process able to
+/// write its store, on an engine that admits no other writer
+/// ([`Transaction::sole_writer`]); unset on every other store, and on a
+/// datastore that did not open its store itself.
 ///
-/// A `Building` or `Closing` state with no owner is one handed back for any
-/// builder to continue ([`super::builder::Building::hand_back`]), or a
-/// generation a committed `REBUILD INDEX` staged. It still fences compaction
-/// ([`build_owner_holds`]), since its index is half built. Only a bounded pass
-/// claims on this; every other claim waits out the lease
-/// ([`build_owner_expired`]).
-pub(super) fn build_claimable(state: &IndexBuildState, now: DateTime<Utc>) -> bool {
-	state.owner.is_none() || build_owner_expired(state, now)
+/// The process that held the store before that instant has released it, and
+/// every builder it ran stopped with it. A build whose lease was last renewed
+/// before that instant therefore has no live owner, however recent the
+/// renewal, and is read as lapsed at once rather than a whole lease later.
+/// Until such a build is adopted, every write that changes its index's fields
+/// waits in admission if it was `Closing`. A lease renewed from that instant
+/// on was renewed in this process and is judged by its age, as everywhere
+/// else. Both instants are read from the wall clock of the one host the store
+/// is held on, so a clock stepped back across the restart only leaves a lease
+/// to be judged by its age.
+#[derive(Clone, Default)]
+pub(crate) struct SoleHold(Arc<OnceLock<DateTime<Utc>>>);
+
+impl SoleHold {
+	/// Record that the store has had no other writer since `at`. Only the
+	/// first call counts.
+	pub(crate) fn begin(&self, at: DateTime<Utc>) {
+		let _ = self.0.set(at);
+	}
+
+	/// Whether this datastore holds its store alone.
+	pub(crate) fn is_held(&self) -> bool {
+		self.0.get().is_some()
+	}
+
+	/// Whether the owner lease of `state` has lapsed by `now`: by its age
+	/// ([`build_owner_expired`]), or because it was last renewed before the
+	/// store was held.
+	pub(super) fn owner_expired(&self, state: &IndexBuildState, now: DateTime<Utc>) -> bool {
+		build_owner_expired(state, now)
+			|| self
+				.0
+				.get()
+				.is_some_and(|since| state.owner_heartbeat_at.unwrap_or(state.updated_at) < *since)
+	}
+
+	/// Whether a builder may claim the build `state` names, as a takeover of
+	/// its generation: it names no owner, or its owner's lease has lapsed by
+	/// `now` ([`Self::owner_expired`]).
+	///
+	/// A `Building` or `Closing` state with no owner is one handed back for any
+	/// builder to continue ([`super::builder::Building::hand_back`]), or a
+	/// generation a committed `REBUILD INDEX` staged. It still fences
+	/// compaction ([`build_owner_holds`]), since its index is half built. Only a
+	/// bounded pass claims on this; every other claim waits out the lease.
+	pub(super) fn claimable(&self, state: &IndexBuildState, now: DateTime<Utc>) -> bool {
+		state.owner.is_none() || self.owner_expired(state, now)
+	}
 }
 
 /// Who holds an index's build, as a compaction pass acts on it.
@@ -311,10 +405,14 @@ pub(crate) async fn build_owner_is_live(tx: &Transaction, ikb: &IndexKeyBase) ->
 /// clears the owner and fences that statement in one commit acts on it
 /// ([`clear_lapsed_online_owner`]), and only where
 /// [`lapsed_online_owners_clear`] allows.
+///
+/// An owner kept by a live keeper of this process that commits no heartbeat
+/// ([`keep_unbeaten`]) never lapses here.
 pub(crate) fn online_owner_lapsed(state: &IndexBuildState, now: DateTime<Utc>) -> bool {
 	state.phase == IndexBuildPhase::Online
 		&& state.owner.is_some()
 		&& build_owner_expired(state, now)
+		&& !kept_here_unbeaten(state.owner)
 }
 
 /// Whether a lapsed `Online` owner may be cleared on the store `tx` reads:
@@ -426,8 +524,13 @@ async fn fence_table_definition(tx: &Transaction, ikb: &IndexKeyBase) -> Result<
 /// The resume scan visits only the indexes the catalog defines, so a
 /// compaction pass that holds a request for such an index is the only reader
 /// that reaches this state ([`retire_uncommitted_build`]).
+///
+/// An owner kept by a live keeper of this process that commits no heartbeat
+/// ([`keep_unbeaten`]) never lapses here.
 pub(crate) fn uncommitted_build_lapsed(state: &IndexBuildState, now: DateTime<Utc>) -> bool {
-	build_owner_holds(Some(state.clone())) && build_owner_expired(state, now)
+	build_owner_holds(Some(state.clone()))
+		&& build_owner_expired(state, now)
+		&& !kept_here_unbeaten(state.owner)
 }
 
 /// Retire, in `tx`, the build of the index `ikb` names when its definition

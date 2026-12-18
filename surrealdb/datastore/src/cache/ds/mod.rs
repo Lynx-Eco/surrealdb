@@ -12,7 +12,7 @@ pub use entry::Entry;
 pub use function::{FunctionFacts, FunctionSnapshot};
 pub use lookup::Lookup;
 use quick_cache::sync::DefaultLifecycle;
-use quick_cache::{DefaultHashBuilder, OptionsBuilder};
+use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
 
 /// Concurrent cache for values that should be shared across transactions on
 /// this datastore (schema slices, live-query versions, JWKS payloads, a
@@ -68,5 +68,23 @@ impl DatastoreCache {
 	/// Clear all items from the datastore cache
 	pub fn clear(&self) {
 		self.cache.clear();
+	}
+
+	/// Drops every entry the cache's capacity may evict, and keeps the pinned
+	/// ones (the JWKS documents, whose refresh cooldown their presence
+	/// enforces). The next lookup of a dropped entry misses and reads the
+	/// store, as after an eviction.
+	pub fn evict_unpinned(&self) {
+		self.cache.retain(|key, entry| weight::Weight.weight(key, entry) == 0);
+	}
+
+	/// How many entries the cache holds.
+	pub fn len(&self) -> usize {
+		self.cache.len()
+	}
+
+	/// Whether the cache holds no entry.
+	pub fn is_empty(&self) -> bool {
+		self.cache.is_empty()
 	}
 }

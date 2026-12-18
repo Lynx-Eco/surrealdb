@@ -13,7 +13,7 @@
 //! region kinds; the verifier does, so a container that breaks those rules can be built and
 //! reported. A call that fails changes nothing.
 
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 
 use super::block::BlockData;
 use super::copy::{self, IdMap, StatementCopy};
@@ -55,6 +55,18 @@ fn is_yield_terminator(kind: &OpKind) -> bool {
 				| OpKind::Logical(LogOp::Yield)
 				| OpKind::Phys(PhysOp::Yield)
 		)
+}
+
+/// Whether `op` is a regionless expression op other than closure creation or invocation dispatch,
+/// so that removing it or substituting its result with another such op's result leaves closure
+/// resolution, write-image classification and physical provenance unchanged across the container.
+fn is_token_neutral_expr_op(ir: &Ir, op: OpId) -> bool {
+	let Some(data) = ir.ops.get(op) else {
+		return false;
+	};
+	data.regions.is_empty()
+		&& matches!(data.kind, OpKind::Expr(_))
+		&& !matches!(data.kind, OpKind::Expr(ExprOp::ClosureCreate(_) | ExprOp::Dispatch(_)))
 }
 
 /// Where a new op goes.
@@ -424,11 +436,13 @@ impl<'a> Rewriter<'a> {
 	/// no tokens afterwards ([`Ir::holds_no_tokens`](super::ir::Ir)) until they are threaded
 	/// again.
 	pub(crate) fn strip_tokens(&mut self, region: RegionId) {
-		let mut ops: Vec<OpId> = Vec::new();
-		let mut blocks: Vec<BlockId> = Vec::new();
+		let mut ops: SmallVec<[OpId; 64]> = SmallVec::new();
+		let mut blocks: SmallVec<[BlockId; 24]> = SmallVec::new();
 		self.collect_scope(region, &mut ops, &mut blocks);
 		for op in &ops {
-			self.drop_token_operand_uses(*op);
+			if self.ir.op_tokens.contains_key(*op) {
+				self.drop_token_operand_uses(*op);
+			}
 		}
 		for op in &ops {
 			self.ir.note_created(*op);
@@ -453,7 +467,12 @@ impl<'a> Rewriter<'a> {
 	}
 
 	/// Every op and block at and beneath `region`.
-	fn collect_scope(&self, region: RegionId, ops: &mut Vec<OpId>, blocks: &mut Vec<BlockId>) {
+	fn collect_scope(
+		&self,
+		region: RegionId,
+		ops: &mut SmallVec<[OpId; 64]>,
+		blocks: &mut SmallVec<[BlockId; 24]>,
+	) {
 		let Some(data) = self.ir.regions.get(region) else {
 			return;
 		};
@@ -554,6 +573,15 @@ impl<'a> Rewriter<'a> {
 	/// (see [`Rewriter::record_replacements`]), a replacement of one value by another is appended
 	/// to it, even when `from` has no use.
 	pub(crate) fn replace_all_uses(&mut self, from: ValueId, to: ValueId) -> Result<(), IrError> {
+		self.replace_all_uses_inner(from, to, false)
+	}
+
+	fn replace_all_uses_inner(
+		&mut self,
+		from: ValueId,
+		to: ValueId,
+		preserve_tokens: bool,
+	) -> Result<(), IrError> {
 		if self.ir.values.get(from).is_none() || self.ir.values.get(to).is_none() {
 			return Err(IrError::Stale("value"));
 		}
@@ -581,7 +609,11 @@ impl<'a> Rewriter<'a> {
 			{
 				*operand = to;
 			}
-			self.ir.bump_with_ancestors(held.user);
+			if preserve_tokens {
+				self.ir.bump_with_ancestors_facts_only(held.user);
+			} else {
+				self.ir.bump_with_ancestors(held.user);
+			}
 		}
 		if let Some(value) = self.ir.values.get_mut(to) {
 			value.uses.extend(moved);
@@ -634,6 +666,23 @@ impl<'a> Rewriter<'a> {
 	/// erased with it under the same reason. The call fails before changing anything when `with`
 	/// does not match `op`'s results, names a dangling value or a value `op` defines, or when a
 	/// nested op's result is read outside `op`.
+	/// Whether removing `op` and replacing its results by `with` in a threaded container keeps
+	/// every remaining op's and block's required tokens unchanged.
+	fn preserves_tokens_on_remove(&self, op: OpId, with: &[ValueId]) -> bool {
+		self.ir.threaded
+			&& !self.ir.holds_no_tokens(op)
+			&& is_token_neutral_expr_op(self.ir, op)
+			&& self.ir.token_operands(op).is_empty()
+			&& self.ir.token_results(op).is_empty()
+			&& with.iter().all(|value| {
+				matches!(
+					self.ir.values.get(*value).map(|data| data.def),
+					Some(ValueDef::OpResult { op: definer, .. })
+						if is_token_neutral_expr_op(self.ir, definer)
+				)
+			})
+	}
+
 	pub(crate) fn replace_op(&mut self, op: OpId, with: &[ValueId]) -> Result<(), IrError> {
 		let data = self.ir.ops.get(op).ok_or(IrError::Stale("op"))?;
 		if with.len() != data.results.len() {
@@ -651,17 +700,18 @@ impl<'a> Rewriter<'a> {
 		}
 		let subtree = self.erasable_subtree(op, true)?;
 		self.check_token_results_forwardable(op)?;
+		let preserve_tokens = self.preserves_tokens_on_remove(op, with);
 		let ids: SmallVec<[OpId; 2]> = held_ids(&data.provenance, op).collect();
 		let reason = with
 			.iter()
 			.find_map(|value| self.ir.value_owner(*value))
 			.map_or(EliminationReason::DeadPure, EliminationReason::MergedInto);
 		for (result, value) in results.iter().zip(with) {
-			self.replace_all_uses(*result, *value)?;
+			self.replace_all_uses_inner(*result, *value, preserve_tokens)?;
 		}
 		self.forward_token_results(op)?;
 		for value in with {
-			self.merge_provenance_into_definer(*value, &ids);
+			self.merge_provenance_into_definer(*value, &ids, preserve_tokens);
 		}
 		for member in &subtree {
 			self.drop_operand_uses(*member);
@@ -669,7 +719,11 @@ impl<'a> Rewriter<'a> {
 		for member in &subtree {
 			self.free_op(*member, reason, *member == op);
 		}
-		self.ir.bump_enclosing(parent);
+		if preserve_tokens {
+			self.ir.bump_enclosing_facts_only(parent);
+		} else {
+			self.ir.bump_enclosing(parent);
+		}
 		Ok(())
 	}
 
@@ -683,6 +737,7 @@ impl<'a> Rewriter<'a> {
 		let parent = self.ir.ops.get(op).ok_or(IrError::Stale("op"))?.parent;
 		let subtree = self.erasable_subtree(op, false)?;
 		self.check_token_results_forwardable(op)?;
+		let preserve_tokens = self.preserves_tokens_on_remove(op, &[]);
 		self.forward_token_results(op)?;
 		for member in &subtree {
 			self.drop_operand_uses(*member);
@@ -690,7 +745,11 @@ impl<'a> Rewriter<'a> {
 		for member in &subtree {
 			self.free_op(*member, reason, *member == op);
 		}
-		self.ir.bump_enclosing(parent);
+		if preserve_tokens {
+			self.ir.bump_enclosing_facts_only(parent);
+		} else {
+			self.ir.bump_enclosing(parent);
+		}
 		Ok(())
 	}
 
@@ -1072,6 +1131,39 @@ impl<'a> Rewriter<'a> {
 		self.remade_from = outer.remade;
 	}
 
+	/// Runs `f`; every op it creates records only the provenance of `from`, ignoring any outer
+	/// [`Rewriter::derived`] scope, and takes `from`'s physical decisions when re-made with the
+	/// same kind and attributes.
+	///
+	/// Used when copying an existing op into another region: the copy stands for what the copied
+	/// op itself stood for (preserving its own physical effects, loop legality and error scope)
+	/// rather than for the outer op whose rewrite asked for the copy.
+	pub(crate) fn copied_from<R>(&mut self, from: OpId, f: impl FnOnce(&mut Self) -> R) -> R {
+		let outer = self.enter_copied_from(from);
+		let result = f(self);
+		self.leave_derived(outer);
+		result
+	}
+
+	/// Opens the scope of a [`Rewriter::copied_from`] over `from` and answers the scope it
+	/// replaces.
+	#[inline(never)]
+	fn enter_copied_from(&mut self, from: OpId) -> DerivedScope {
+		let remade = std::mem::replace(&mut self.remade_from, smallvec![from]);
+		let provenance = self.provenance_scope.take();
+		let mut set: SmallVec<[OpId; 2]> = match self.ir.ops.get(from) {
+			Some(data) => held_ids(&data.provenance, from).collect(),
+			None => smallvec![from],
+		};
+		set.sort_unstable();
+		set.dedup();
+		self.provenance_scope = Some(set);
+		DerivedScope {
+			provenance,
+			remade,
+		}
+	}
+
 	/// Moves the container forward to `to`. The only operation that changes a container's
 	/// phase; a statement copy starts at the phase of the container it was copied from.
 	///
@@ -1219,7 +1311,12 @@ impl<'a> Rewriter<'a> {
 	/// Adds the ids in `ids` to the provenance of the op defining `value`, when an op defines
 	/// it. A `Bound` definer keeps standing for itself; a definer that already holds every id
 	/// is left as it is.
-	fn merge_provenance_into_definer(&mut self, value: ValueId, ids: &[OpId]) {
+	fn merge_provenance_into_definer(
+		&mut self,
+		value: ValueId,
+		ids: &[OpId],
+		preserve_tokens: bool,
+	) {
 		let Some(ValueDef::OpResult {
 			op: definer,
 			..
@@ -1244,7 +1341,11 @@ impl<'a> Rewriter<'a> {
 		if let Some(data) = self.ir.ops.get_mut(definer) {
 			data.provenance = Provenance::From(merged);
 		}
-		self.ir.bump_with_ancestors(definer);
+		if preserve_tokens {
+			self.ir.bump_with_ancestors_facts_only(definer);
+		} else {
+			self.ir.bump_with_ancestors(definer);
+		}
 	}
 
 	/// Appends `op` and every op of its regions to `out`, each op after the ops of its regions.

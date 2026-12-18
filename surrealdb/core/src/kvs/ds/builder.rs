@@ -53,6 +53,13 @@ pub struct Builder {
 	/// custom broker that owns it instead.
 	notify_channel: Option<Sender<PublicNotification>>,
 	live_query_broker: Option<Arc<dyn MessageBroker>>,
+	/// The bytes the live-query delivery queues may hold before a commit that
+	/// publishes notifications waits; see [`Builder::with_live_query_queue_bytes`].
+	live_query_queue_bytes: Option<u64>,
+	/// Whether index builds' waits for their statements are quiet in this
+	/// process, set when the datastore is built; see
+	/// [`Builder::with_quiet_index_keepers`].
+	quiet_index_keepers: Option<bool>,
 	/// A host-provided source for `SHOW CHANGES`, consulted in place of the change-feed keyspace.
 	changefeed_source: Option<Arc<dyn ChangeFeedSource>>,
 	/// Public HTTP endpoint this datastore publishes for cross-node messaging
@@ -192,6 +199,8 @@ impl Builder {
 			shutdown: CancellationToken::new(),
 			notify_channel: None,
 			live_query_broker: None,
+			live_query_queue_bytes: None,
+			quiet_index_keepers: None,
 			changefeed_source: None,
 			http_endpoint: None,
 			id: None,
@@ -390,15 +399,6 @@ impl Builder {
 		self
 	}
 
-	/// Has no effect. A blocking `DEFINE INDEX` or `REBUILD INDEX` on a datastore built with
-	/// [`Builder::without_index_build_tasks`] runs its whole build on the statement's own task, so
-	/// no number of batches bounds it; `CONCURRENTLY` leaves a build to
-	/// [`Datastore::run_index_builds`]. Kept so that a host calling it still compiles.
-	#[deprecated(note = "a blocking index build runs to its end; this setting has no effect")]
-	pub fn with_inline_index_build_batches(self, _batches: usize) -> Self {
-		self
-	}
-
 	/// Builds a datastore without opening a transaction, for a backend that
 	/// may not serve one until it reports serve-readiness.
 	///
@@ -418,7 +418,16 @@ impl Builder {
 		self
 	}
 
-	/// Adds a channel for receiving notifications from this datastore
+	/// Adds a channel for receiving notifications from this datastore.
+	///
+	/// The channel's capacity is the caller's: the datastore never waits on it
+	/// in a commit. Notifications are queued, in commit order, on a queue per
+	/// node, and a task sends them into `channel`, waiting while it is full; a
+	/// burst over the capacity waits in that queue, which is unbounded unless
+	/// [`Builder::with_live_query_queue_bytes`] bounds it. A bounded channel
+	/// allocates its slots when it is made
+	/// ([`NOTIFICATIONS_CHANNEL_SIZE`](surrealdb_cnf::NOTIFICATIONS_CHANNEL_SIZE)
+	/// is the size the server picks).
 	pub fn with_notify(mut self, channel: Sender<PublicNotification>) -> Self {
 		self.notify_channel = Some(channel);
 		self
@@ -427,6 +436,43 @@ impl Builder {
 	/// Installs the broker used to deliver buffered live-query notifications after commit.
 	pub fn with_live_query_broker(mut self, broker: Arc<dyn MessageBroker>) -> Self {
 		self.live_query_broker = Some(broker);
+		self
+	}
+
+	/// Bounds the bytes the live-query delivery queues hold.
+	///
+	/// Each notification a commit publishes is queued, in commit order, until
+	/// the broker takes it (with [`Builder::with_notify`], until the channel
+	/// has room for it), weighed by an estimate of what its record and result
+	/// values hold. Once the queues hold more than `bytes`, a commit that
+	/// published notifications waits, after it has applied and before its
+	/// statement answers, until they hold no more. No notification is dropped:
+	/// a single one larger than the bound is queued and passes alone, and the
+	/// queues exceed the bound by at most the notifications of the commits
+	/// waiting. `0` makes each publishing commit wait until the queues are
+	/// empty.
+	///
+	/// A waiting commit stops waiting when the datastore shuts down, and when
+	/// the queues go a second without a delivery (a reader of the channel that
+	/// waits on a commit waiting here): commits then go on unbounded until the
+	/// next delivery. Unset, the queues are unbounded and no commit waits on
+	/// them.
+	pub fn with_live_query_queue_bytes(mut self, bytes: u64) -> Self {
+		self.live_query_queue_bytes = Some(bytes);
+		self
+	}
+
+	// LYNX PATCH (memory plan b5, #20).
+	/// Make index builds' waits for their statements quiet in this process: a
+	/// published build's keeper on a store this process writes alone commits
+	/// no ownership heartbeat and is judged live here while it runs, and the
+	/// waits wake on their notify instead of polling every 100 ms. For an
+	/// embedding application whose process alone writes its store. The setting
+	/// is the process's, taken when the datastore is built (a builder dropped
+	/// unbuilt sets nothing); unset, builds wait and heartbeat as they always
+	/// have.
+	pub fn with_quiet_index_keepers(mut self, quiet: bool) -> Self {
+		self.quiet_index_keepers = Some(quiet);
 		self
 	}
 
@@ -554,7 +600,8 @@ impl Builder {
 	}
 
 	/// Make queries spill nowhere, even where the platform has a default store to spill to.
-	#[cfg(all(test, feature = "kv-surrealkv"))]
+	#[cfg(test)]
+	#[cfg_attr(not(any(feature = "kv-mem", feature = "kv-surrealkv")), allow(dead_code))]
 	pub(crate) fn without_temp_store(mut self) -> Self {
 		self.no_temp_store = true;
 		self
@@ -604,6 +651,27 @@ impl Builder {
 		self.build_with_factory_path(path, CommunityComposer()).await
 	}
 
+	/// Build a datastore from an already-separated scheme-prefixed `raw_path`
+	/// and optional `query` parameter string (`key=value&...`), preserving any
+	/// `?` characters inside `raw_path` as literal filesystem characters.
+	pub async fn build_with_path_and_query(
+		self,
+		raw_path: &str,
+		query: Option<&str>,
+	) -> Result<Arc<Datastore>> {
+		let composer = CommunityComposer();
+		let parts = composer
+			.new_transaction_builder_from_parts(
+				raw_path,
+				query,
+				self.shutdown.clone(),
+				self.config.clone(),
+			)
+			.await?;
+		let (datastore, ()) = self.finish_build_with_composer(parts, &composer).await?;
+		Ok(datastore)
+	}
+
 	pub async fn build_with_factory_path<F>(self, path: &str, composer: F) -> Result<Arc<Datastore>>
 	where
 		F: TransactionBuilderFactory + 'static,
@@ -625,43 +693,56 @@ impl Builder {
 	where
 		F: TransactionBuilderFactory + 'static,
 	{
-		let mut this = self;
+		let parts = composer
+			.new_transaction_builder(path, self.shutdown.clone(), self.config.clone())
+			.await?;
+		self.finish_build_with_composer(parts, composer).await
+	}
+
+	async fn finish_build_with_composer<F>(
+		mut self,
+		parts: TransactionBuilderParts<F::RouterState>,
+		composer: &F,
+	) -> Result<(Arc<Datastore>, F::RouterState)>
+	where
+		F: TransactionBuilderFactory + 'static,
+	{
 		let TransactionBuilderParts {
 			builder,
 			router_state,
-		} = composer.new_transaction_builder(path, this.shutdown.clone(), this.config.clone()).await?;
-		if this.id.is_none()
+		} = parts;
+		if self.id.is_none()
 			&& let Some(id) = composer.datastore_node_id()
 		{
-			this.id = Some(Uuid::from_bytes(id));
+			self.id = Some(Uuid::from_bytes(id));
 		}
 		// Pull the local node's public HTTP endpoint from the composer (clustered editions
 		// surface it from their topology config). Persisted on every `Node` row this
 		// datastore writes so other cluster members can discover it via the catalog.
-		if this.http_endpoint.is_none() {
-			this.http_endpoint = composer.http_endpoint();
+		if self.http_endpoint.is_none() {
+			self.http_endpoint = composer.http_endpoint();
 		}
 		// Resolve the broker once: explicit `with_live_query_broker` wins, otherwise let the
 		// composer decide (community returns a `LocalMessageBroker`, enterprise returns its
 		// relay broker). Skipped when notifications are disabled.
-		if this.live_query_broker.is_none()
-			&& let Some(channel) = this.notify_channel.as_ref()
+		if self.live_query_broker.is_none()
+			&& let Some(channel) = self.notify_channel.as_ref()
 		{
-			this.live_query_broker = Some(composer.live_query_broker(channel.clone()));
+			self.live_query_broker = Some(composer.live_query_broker(channel.clone()));
 		}
 		#[cfg(feature = "surrealism")]
-		if this.extension_runner.is_none() {
-			this.extension_runner = composer.extension_runner(&this.config);
+		if self.extension_runner.is_none() {
+			self.extension_runner = composer.extension_runner(&self.config);
 		}
 		let bucket_store_provider =
-			this.bucket_store_provider.take().unwrap_or_else(|| Box::new(CommunityComposer()));
+			self.bucket_store_provider.take().unwrap_or_else(|| Box::new(CommunityComposer()));
 		let buckets = BucketsManager::new(
 			bucket_store_provider,
-			this.config.load(),
-			Arc::clone(&this.observer),
+			self.config.load(),
+			Arc::clone(&self.observer),
 		);
 
-		let datastore = this.build_with_tx_builder_buckets(builder, buckets).await?;
+		let datastore = self.build_with_tx_builder_buckets(builder, buckets).await?;
 
 		// The broker was built before the datastore (because the datastore owns it). Once
 		// the catalog is reachable, hand the broker a resolver so cross-node routing can
@@ -687,7 +768,6 @@ impl Builder {
 		builder: Box<dyn TransactionBuilder>,
 		buckets: BucketsManager,
 	) -> Result<Arc<Datastore>> {
-		let triggers = Arc::new(surrealdb_datastore::triggers::CommitTriggers::new());
 		// Read before `self` is partially moved below.
 		let maintenance = self.maintenance;
 		let startup = self.startup;
@@ -714,6 +794,10 @@ impl Builder {
 			None => FeatureLevelSetting::Unset,
 		};
 		let config = Arc::new(runtime_config);
+		let triggers =
+			Arc::new(surrealdb_datastore::triggers::CommitTriggers::with_epoch_catalog_bytes(
+				config.datastore.catalog_cache_bytes,
+			));
 		// One cell per store, attached before the factory is cloned into the index
 		// builder and the sequences, so that every transaction shares it.
 		let tf = TransactionFactory::new(
@@ -751,10 +835,22 @@ impl Builder {
 			);
 		}
 
+		// A commit waiting for room on the queues stops waiting at shutdown.
+		let queue_bytes = self.live_query_queue_bytes;
+		if let Some(quiet) = self.quiet_index_keepers {
+			crate::kvs::index::set_quiet_keepers(quiet);
+		}
+		let live_query_broker = self
+			.live_query_broker
+			.map(|broker| OrderedBroker::bounded(broker, queue_bytes, shutdown.clone()));
 		let datastore = Datastore {
 			shutdown,
 			maintenance: parking_lot::Mutex::new(super::MaintenanceDriver::Undriven),
+			live_kill_gate: Default::default(),
 			answers_write_barriers: std::sync::atomic::AtomicBool::new(false),
+			remote_holds: Default::default(),
+			registered_at_barrier: std::sync::atomic::AtomicU64::new(u64::MAX),
+			registration_answered: std::sync::atomic::AtomicBool::new(false),
 			host_maintenance: tokio::sync::Mutex::new(None),
 			resume_walk: parking_lot::Mutex::new(None),
 			build_walk: parking_lot::Mutex::new(None),
@@ -778,12 +874,13 @@ impl Builder {
 			feature_level_settled: std::sync::atomic::AtomicBool::new(false),
 			id,
 			running_events: crate::doc::RunningEvents::default(),
+			ctx_handles: arc_swap::ArcSwapOption::empty(),
 			transaction_factory: tf.clone(),
 			auth_enabled: self.authenticate,
 			dynamic_configuration,
 			slow_log: self.slow_log,
 			transaction_timeout: self.transaction_timeout,
-			live_query_broker: self.live_query_broker.map(OrderedBroker::new),
+			live_query_broker,
 			changefeed_source: self.changefeed_source,
 			live_query_router: Arc::new(LiveQueryRouter::new()),
 			scheduler: None,
@@ -802,7 +899,11 @@ impl Builder {
 			no_temp_store: self.no_temp_store,
 			memory_host: Default::default(),
 			http_endpoint: self.http_endpoint,
-			capabilities: ArcSwap::from_pointee(capabilities),
+			capabilities: ArcSwap::from_pointee(super::CapabilitiesState {
+				capabilities: Arc::new(capabilities),
+				#[cfg(feature = "http")]
+				http_client,
+			}),
 			index_stores: IndexStores::new(
 				config.idx.hnsw_cache_size,
 				config.idx.diskann_cache_size,
@@ -821,6 +922,7 @@ impl Builder {
 			graphql_schema_cache: crate::graphql::cache::GraphQLSchemaCache::default(),
 			function_registry,
 			live_units: Arc::default(),
+			prepared_texts: Arc::default(),
 			compiled_units: Arc::new(crate::exec::vm::units::CompiledUnits::for_config(
 				&config.exec,
 			)),
@@ -837,8 +939,6 @@ impl Builder {
 			)),
 			#[cfg(feature = "surrealism")]
 			lazy_extensions: self.lazy_extensions,
-			#[cfg(feature = "http")]
-			http_client: ArcSwap::new(http_client),
 			observer,
 			parser_config: Arc::new(self.config.load::<crate::syn::ParserConfig>()),
 			config,
@@ -936,6 +1036,10 @@ async fn run_startup(datastore: &Arc<Datastore>, startup: Startup) -> Result<()>
 			..
 		} => return Ok(()),
 	}
+	// No build or maintenance task of this datastore has started yet, so on
+	// an engine that admits no other writer every build owner and task lease
+	// the store records belongs to a process that has released it.
+	Datastore::retry_bootstrap("Hold the store", || datastore.hold_sole_writer_store()).await?;
 	// A datastore without its maintenance tasks is not a working database,
 	// so starting them is the constructor's job rather than every embedder's
 	// to remember. Opt out with `without_maintenance_tasks`.
@@ -969,6 +1073,11 @@ async fn run_startup(datastore: &Arc<Datastore>, startup: Startup) -> Result<()>
 		// job but the heartbeat until that call has run the migrations.
 		if is_new || crate::kvs::migration::settled(datastore).await? {
 			datastore.mark_migrated();
+		}
+		// A store this process did not create may hold builds the process
+		// before it left unfinished.
+		if !is_new {
+			datastore.resume_builds_left_by_an_earlier_process().await;
 		}
 		// A read-only store runs the membership refresh alone: every other task
 		// writes.

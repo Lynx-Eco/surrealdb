@@ -130,19 +130,20 @@ fn event_clauses(
 	}
 	let mut clauses = Vec::with_capacity(attrs.events.len());
 	for (shape, definition) in attrs.events.iter().zip(definitions.iter()) {
-		let when = clause(lowerer, regions, shape.when, &definition.when)?;
+		let when = clause(lowerer, regions, &definition.when)?;
 		let mut then = Vec::with_capacity(shape.then.len());
 		let mut then_depths = Vec::with_capacity(shape.then.len());
 		if shape.then.len() > definition.then.len() {
 			return Err(IrError::Stale("ir_lower::events: the THEN clauses of an event"));
 		}
 		for (stated, source) in shape.then.iter().zip(&definition.then) {
-			then.push(clause(lowerer, regions, *stated, source)?);
+			then.push(clause(lowerer, regions, source)?);
 			then_depths.push(depth(*stated));
 		}
 		// Every region is lowered above, so that a clause the lowering refuses refuses the unit
 		// whether or not the event is dormant. A dormant event runs no clause, so its pipelines
-		// are held by the program and read by no event.
+		// are held by the program and read by no event. LYNX PATCH (t_39b4c0daf8c7): a dormant
+		// event's only region is its `WHEN`; it states no `THEN` clause to lower.
 		clauses.push(match shape.dormant {
 			true => EventClauses {
 				when: None,
@@ -173,12 +174,11 @@ fn depth(clause: EventClause) -> ClauseDepth {
 }
 
 /// The index among the program's host pipelines of the pipeline of the next clause region, which
-/// `stated` describes and which is lowered from `source`: the calls the clause makes spend what
+/// is lowered from `source`: the calls the clause makes spend what
 /// `source` spends on the way to them ([`crate::exec::vm::depth`]).
 fn clause(
 	lowerer: &mut Lowerer<'_>,
 	regions: &mut impl Iterator<Item = RegionId>,
-	stated: EventClause,
 	source: &crate::expr::Expr,
 ) -> Result<u16, IrError> {
 	let region = regions.next().ok_or(IrError::Invariant {
@@ -186,7 +186,7 @@ fn clause(
 	})?;
 	let sites = Arc::new(crate::exec::vm::depth::ExprDepth::of_expr(source));
 	let outer = lowerer.resite(Some(sites));
-	let pipeline = host(lowerer, |lowerer| clause_pipeline(lowerer, region, stated));
+	let pipeline = host(lowerer, |lowerer| clause_pipeline(lowerer, region));
 	lowerer.resite(outer);
 	lowerer.em.host_code(pipeline?)
 }
@@ -207,17 +207,11 @@ fn host(
 /// The pipeline over the image an event is about that emits the value of the clause region
 /// `region`, in the privileged frame the event's clauses run in.
 ///
-/// A statement or a call of a function the clause holds under an `AUTH LIMIT` is a unit planned
-/// for the principal the limit narrows the caller to; a closure it makes there is refused with
-/// [`IrError::NotYet`] ([`super::stage::refuse_narrowed`]).
-fn clause_pipeline(
-	lowerer: &mut Lowerer<'_>,
-	region: RegionId,
-	stated: EventClause,
-) -> Result<Pipeline, IrError> {
+/// A statement, a call of a function or the body of a closure the clause holds under an `AUTH
+/// LIMIT` is a unit planned for the principal the limit narrows the caller to.
+fn clause_pipeline(lowerer: &mut Lowerer<'_>, region: RegionId) -> Result<Pipeline, IrError> {
 	let ir = lowerer.ir;
 	let container = region_frame(ir, region)?;
-	super::stage::refuse_narrowed(ir, region, stated.caller_bound)?;
 	bind_images(lowerer, region)?;
 	lowerer.in_host_frame(container, |lowerer| {
 		let value = lowerer.region_value(region)?;
@@ -393,7 +387,9 @@ mod tests {
 
 	/// A dormant event holds no clause of its own: the program still holds the pipelines every
 	/// region lowers to, in the order of the regions, and the clauses of the events after it are
-	/// numbered as they are without it. The depth its `WHEN` spends is kept.
+	/// numbered as they are without it. The depth its `WHEN` spends is kept. LYNX PATCH
+	/// (t_39b4c0daf8c7): the second event's `WHEN` is never truthy, so its `WHEN` is its only
+	/// region.
 	#[test]
 	fn a_dormant_event_lowers_every_region_and_runs_no_clause() {
 		let definitions = || {
@@ -419,8 +415,8 @@ mod tests {
 		let whens: Vec<Option<u16>> = events.clauses.iter().map(|clauses| clauses.when).collect();
 		let thens: Vec<Vec<u16>> =
 			events.clauses.iter().map(|clauses| clauses.then.clone()).collect();
-		assert_eq!(whens, vec![Some(0), None, None, Some(6)]);
-		assert_eq!(thens, vec![vec![1, 2], vec![], vec![], vec![7]]);
+		assert_eq!(whens, vec![Some(0), None, None, Some(5)]);
+		assert_eq!(thens, vec![vec![1, 2], vec![], vec![], vec![6]]);
 		assert!(events.clauses[1].then_depths.is_empty());
 		assert_eq!(
 			events.clauses[1].when_depth,
@@ -430,28 +426,30 @@ mod tests {
 		assert_eq!(lowered.program.host_code.len(), live.program.host_code.len());
 	}
 
-	/// A clause the lowering refuses refuses the unit whether or not its event is dormant. The
-	/// refusal is driven with a region built directly, since no SurrealQL clause reaches the
-	/// lowering's own refusal without first meeting the error of an earlier stage.
+	/// LYNX PATCH (t_39b4c0daf8c7): an event whose `WHEN` is never truthy for the action states
+	/// its `WHEN` alone, and no `THEN` clause, as an `ASYNC` event does; for an action it can fire
+	/// for, it states every `THEN` clause. The shape agrees with the definitions either way.
 	#[test]
-	fn a_dormant_event_still_refuses_what_its_regions_refuse() {
-		let definitions =
-			|| vec![sync("one", "true", &[]), sync("two", "false", &["(SELECT * FROM audit)"])];
-		let limit = || Some(surrealdb_iam::AuthLimit::new(surrealdb_iam::Level::Root, None));
-		// The `THEN` of the second event is the third region, and it makes a closure.
-		let closing = |b: &mut Builder, args: &[ValueId], at: usize| match at {
-			2 => b.closure(),
-			_ => truth(b, args, at),
-		};
-		for dormant in [false, true] {
-			let b = container_with(
-				definitions(),
-				|attrs| attrs.events[1].dormant = dormant,
-				limit(),
-				closing,
-			);
-			assert!(matches!(lower(&b), Err(IrError::NotYet { .. })), "dormant: {dormant}");
-		}
+	fn an_event_that_never_fires_for_the_action_states_no_then_clause() {
+		let definitions: Arc<[EventDefinition]> = Arc::from(vec![
+			sync("gone", "$event = 'DELETE' AND $quiet != true", &["(CREATE log)", "(CREATE b)"]),
+			sync("always", "true", &["(CREATE c)"]),
+		]);
+		let update = events_over(&definitions, Action::Update);
+		assert!(update.attrs.events[0].then.is_empty());
+		assert_eq!(update.attrs.events[1].then.len(), 1);
+		assert_eq!(update.attrs.region_kinds().len(), 3, "two WHENs and one THEN");
+		assert_eq!(update.regions.len(), 3);
+		assert_eq!(update.attrs.fault(), None);
+		let delete = events_over(&definitions, Action::Delete);
+		assert_eq!(delete.attrs.events[0].then.len(), 2);
+		assert_eq!(delete.attrs.region_kinds().len(), 5);
+		assert_eq!(delete.attrs.fault(), None);
+		let mut stated = update.attrs;
+		stated.events[0].then = delete.attrs.events[0].then.clone();
+		assert!(stated.fault().is_some(), "a THEN stated for an event that never fires disagrees");
+		let lowered = lower(&container(definitions.to_vec(), truth)).expect("the unit lowers");
+		assert_eq!(lowered.program.host_code.len(), 3);
 	}
 
 	/// What a clause spends of the computation-depth budget is what its shape states, and the run
@@ -503,11 +501,10 @@ mod tests {
 	}
 
 	/// A clause that holds a statement or a call of a function under an `AUTH LIMIT` lowers: each
-	/// is a unit planned for the principal the limit narrows the caller to. A clause that makes a
-	/// closure there is refused, since no unit of that principal is requested for its body. The
-	/// same clauses with no limit lower.
+	/// is a unit planned for the principal the limit narrows the caller to, and so is the body of a
+	/// closure a clause makes. The same clauses with no limit lower.
 	#[test]
-	fn a_clause_that_makes_a_closure_under_an_auth_limit_is_refused() {
+	fn a_clause_that_makes_a_closure_under_an_auth_limit_lowers() {
 		let definitions = || vec![sync("one", "true", &["(SELECT * FROM audit)"])];
 		let limit = || Some(surrealdb_iam::AuthLimit::new(surrealdb_iam::Level::Root, None));
 		let closing = |b: &mut Builder, args: &[ValueId], at: usize| match at {
@@ -517,7 +514,7 @@ mod tests {
 		let limited = container_with(definitions(), |_| {}, limit(), truth);
 		assert!(lower(&limited).is_ok());
 		let limited = container_with(definitions(), |_| {}, limit(), closing);
-		assert!(matches!(lower(&limited), Err(IrError::NotYet { .. })));
+		assert!(lower(&limited).is_ok());
 		assert!(lower(&container(definitions(), truth)).is_ok());
 	}
 

@@ -38,7 +38,36 @@ pub struct SurrealKvConfig {
 	/// place when it is opened (default: false, which refuses to open it). The datastore reads the
 	/// same key to decide whether to upgrade the data such a directory holds.
 	pub experimental_upgrade_from_3x: bool,
+	/// The worker threads of the process's shared blocking pool, which runs the engine's
+	/// blocking work, or `None` for the pool's default (key `kvs_threadpool_size`). Applied by
+	/// the first datastore of the process to build the pool, and only when the operator has not
+	/// set `SURREAL_KVS_THREADPOOL_SIZE`; see `surrealdb_kvs::threadpool::initialise_with`.
+	pub threadpool_size: Option<usize>,
+	/// The worker threads of the process's SurrealKV background runtime (`surrealkv-background`,
+	/// key `surrealkv_background_workers`, default [`DEFAULT_BACKGROUND_WORKERS`], at least 1).
+	/// Applied by the first datastore of the process to build the runtime; native targets only.
+	///
+	/// The runtime polls three long-lived tasks of each tree: the commit pipeline's flusher, which
+	/// every commit waits on, the memtable flush and the level compaction, plus the interval
+	/// flusher of a datastore opened with `sync=<interval>`. The memtable flush and the compaction
+	/// run their merges inline and hold the worker that polls them until the merge ends; the
+	/// commit pipeline hands its writes and syncs to the blocking pool and holds a worker only
+	/// between them. So with three workers a flush and a compaction running at once still leave
+	/// one for the commit pipeline; with two or one, every commit waits behind a merge for as long
+	/// as it runs (no deadlock: every wait between these tasks is asynchronous). A count below
+	/// three saves threads at that cost and suits a store that writes little.
+	pub background_workers: usize,
 }
+
+/// The worker count of the SurrealKV background runtime when the configuration names none: one
+/// for each long-lived task of a tree (the commit pipeline's flusher, the memtable flush and the
+/// level compaction) and one for the interval flusher and the tasks of further trees.
+pub const DEFAULT_BACKGROUND_WORKERS: usize = 4;
+
+/// The most workers the background runtime is built with: a larger request is
+/// lowered to it, so a mistyped count cannot fail the runtime's build on the
+/// operating system's thread limit.
+pub const MAX_BACKGROUND_WORKERS: usize = 64;
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
@@ -107,6 +136,8 @@ impl Default for SurrealKvConfig {
 			block_cache_capacity: default_block_cache_capacity(),
 			max_memtable_size: default_max_memtable_size(),
 			experimental_upgrade_from_3x: false,
+			threadpool_size: None,
+			background_workers: DEFAULT_BACKGROUND_WORKERS,
 		}
 	}
 }
@@ -170,17 +201,35 @@ const REMOVED_ROCKSDB_KEYS: &[&str] = &[
 
 impl Config for SurrealKvConfig {
 	fn parse(&mut self, map: &surrealdb_cnf::ConfigMap) {
-		map.parse_key("datastore_versioned", &mut self.versioned)
+		map.parse_key_bool("datastore_versioned", &mut self.versioned)
 			.parse_key_with("datastore_retention", &mut self.retention, |x| parse_duration(x).ok())
-			.parse_key("surrealkv_enable_vlog", &mut self.enable_vlog)
+			.parse_key_bool("surrealkv_enable_vlog", &mut self.enable_vlog)
 			.parse_key("surrealkv_block_size", &mut self.block_size)
 			.parse_key("surrealkv_vlog_max_file_size", &mut self.vlog_max_file_size)
 			.parse_key("surrealkv_vlog_threshold", &mut self.vlog_threshold)
 			.parse_key("surrealkv_block_cache_capacity", &mut self.block_cache_capacity)
 			.parse_key("surrealkv_max_memtable_size", &mut self.max_memtable_size)
-			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x);
+			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x)
+			.parse_key_option("kvs_threadpool_size", &mut self.threadpool_size)
+			.parse_key("surrealkv_background_workers", &mut self.background_workers);
+		if self.background_workers == 0 {
+			warn!(
+				target: "surrealdb::core::kvs::surrealkv",
+				"surrealkv_background_workers=0 is below the minimum of 1; using 1"
+			);
+			self.background_workers = 1;
+		}
+		if self.background_workers > MAX_BACKGROUND_WORKERS {
+			warn!(
+				target: "surrealdb::core::kvs::surrealkv",
+				"surrealkv_background_workers={} is above the maximum of {MAX_BACKGROUND_WORKERS}; using {MAX_BACKGROUND_WORKERS}",
+				self.background_workers
+			);
+			self.background_workers = MAX_BACKGROUND_WORKERS;
+		}
 
 		if map.has_key("datastore_sync") {
+			let _ = map.has_key("datastore_sync_data");
 			map.parse_key("datastore_sync", &mut self.sync_mode);
 		} else {
 			map.parse_key("datastore_sync_data", &mut self.sync_mode);
@@ -304,10 +353,57 @@ mod test {
 		assert_eq!(config.sync_mode, default_sync_mode());
 	}
 
+	/// The pool size an embedding application passes reaches the config, and an
+	/// absent or unreadable one leaves the pool's default.
+	#[test]
+	fn test_surrealkv_config_threadpool_size() {
+		assert_eq!(ConfigMap::empty().load::<SurrealKvConfig>().threadpool_size, None);
+		let map = ConfigMap::empty().with_key_value("kvs_threadpool_size", "2");
+		assert_eq!(map.load::<SurrealKvConfig>().threadpool_size, Some(2));
+		let map = ConfigMap::empty().with_key_value("kvs_threadpool_size", "two");
+		assert_eq!(map.load::<SurrealKvConfig>().threadpool_size, None);
+	}
+
+	/// WHY: an embedder sizes the background runtime through the config map (a phone runs fewer
+	/// workers than the default four); an absent or unreadable count keeps four, and zero is
+	/// raised to the floor of one, as a runtime with no worker would never poll a tree's tasks.
+	#[test]
+	fn test_surrealkv_config_background_workers() {
+		use super::DEFAULT_BACKGROUND_WORKERS;
+		assert_eq!(DEFAULT_BACKGROUND_WORKERS, 4);
+		assert_eq!(ConfigMap::empty().load::<SurrealKvConfig>().background_workers, 4);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "3");
+		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 3);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "1");
+		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 1);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "0");
+		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 1);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "many");
+		assert_eq!(map.load::<SurrealKvConfig>().background_workers, 4);
+		let map = ConfigMap::empty().with_key_value("surrealkv_background_workers", "100000");
+		assert_eq!(
+			map.load::<SurrealKvConfig>().background_workers,
+			super::MAX_BACKGROUND_WORKERS,
+			"an oversized count is lowered to the maximum"
+		);
+	}
+
 	#[test]
 	fn test_surrealkv_config_interval_sync() {
 		let map = ConfigMap::from_config_string("sync=5s").map_keys(|x| format!("datastore_{x}"));
 		let config = map.load::<SurrealKvConfig>();
 		assert_eq!(config.sync_mode, SyncMode::Interval(Duration::from_secs(5)));
+	}
+
+	#[test]
+	fn test_surrealkv_config_case_insensitive_booleans() {
+		let map = ConfigMap::from_config_string("Versioned=TRUE&Enable_Vlog=FALSE");
+		let map = map
+			.clone()
+			.map_keys(|x| format!("datastore_{x}"))
+			.join(map.map_keys(|x| format!("surrealkv_{x}")));
+		let config = map.load::<SurrealKvConfig>();
+		assert!(config.versioned);
+		assert!(!config.enable_vlog);
 	}
 }

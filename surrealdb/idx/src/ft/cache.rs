@@ -85,6 +85,23 @@ pub struct TermScope {
 	generation: u64,
 }
 
+#[cfg(test)]
+impl TermScope {
+	/// The scope of index 3 of table `t` in namespace 1, database 2, at
+	/// `generation` under catalog version `catalog`, for tests outside this
+	/// module.
+	pub(crate) fn for_test(generation: u64, catalog: u128) -> Self {
+		Self {
+			ns: NamespaceId(1),
+			db: DatabaseId(2),
+			table: "t".into(),
+			ix: IndexId(3),
+			catalog: Uuid::from_u128(catalog),
+			generation,
+		}
+	}
+}
+
 impl TermScope {
 	/// The scope `tx` reads index `ikb` at, or `None` where its state is read
 	/// uncached: `tx` may write, the table carries no catalog version, or no
@@ -245,7 +262,7 @@ fn docs_entry(compacted: &Compacted, residual: &Option<TermDocsResidual>) -> Opt
 	let Compacted::Postings(postings) = compacted else {
 		return None;
 	};
-	let docs = postings.docs().clone();
+	let docs = postings.shared_docs();
 	Some(Weighed {
 		weight: docs.serialized_size() as u64 + residual_weight(residual),
 		entry: Entry::Term(Arc::new(CompactedTerm {
@@ -264,12 +281,15 @@ fn residual_weight(residual: &Option<TermDocsResidual>) -> u64 {
 
 /// The least a shard of the cache holds.
 ///
-/// The cache is split in shards, and refuses an entry heavier than its shard
-/// can hold. Split as `quick_cache` splits it by default, four shards a core,
-/// a node with many cores would hold a few hundred KiB a shard and refuse the
-/// postings of every common term, which are the entries worth most. So the
-/// cache keeps fewer shards, each at least this large.
-const MIN_SHARD_WEIGHT: u64 = 8 * 1024 * 1024;
+/// The cache is split in shards, and refuses an entry heavier than its shard can hold. Split as
+/// `quick_cache` splits it by default, four shards a core, a node with many cores would hold a few
+/// hundred KiB a shard and refuse the postings of every common term, which are the entries worth
+/// most. So the cache keeps fewer shards, each at least this large: the postings of a term that
+/// every document of a ten-million-document index carries, held as their stored blocks, weigh
+/// about 37 MiB, and a term refused is rebuilt from its posting blocks by every query that reads
+/// it. Every reader of one term takes the same shard whatever the shard count, so fewer shards do
+/// not add contention on a hot term.
+const MIN_SHARD_WEIGHT: u64 = 64 * 1024 * 1024;
 
 /// The process-wide cache of full-text indexes' compacted terms and stored
 /// documents, bounded by the bytes its entries hold. A size of zero caches
@@ -313,6 +333,30 @@ impl FullTextCache {
 	/// out a scope it would never read.
 	pub fn enabled(&self) -> bool {
 		self.entries.is_some()
+	}
+
+	/// The bytes the cache holds now, as its weigher counts them.
+	pub fn weight(&self) -> u64 {
+		self.entries.as_ref().map_or(0, |entries| entries.weight())
+	}
+
+	/// Drops every cached term and document; the next read of each reads the
+	/// index. A fill under way when this runs is left to finish, and lands.
+	pub fn clear(&self) {
+		if let Some(entries) = &self.entries {
+			entries.drain().for_each(drop);
+		}
+	}
+
+	/// Bounds the cache to roughly `size` bytes, evicting what is over it. The
+	/// shards keep the count the cache was built with, so a bound well below
+	/// the one it was built with refuses entries a shard can no longer hold. A
+	/// cache built with a size of zero holds nothing, and a new bound does not
+	/// change that.
+	pub fn set_capacity(&self, size: u64) {
+		if let Some(entries) = &self.entries {
+			entries.set_capacity(size);
+		}
 	}
 
 	/// How many documents' stored state the cache holds now.
@@ -460,12 +504,43 @@ mod tests {
 	fn an_entry_answers_its_own_scope_only() {
 		let cache = FullTextCache::new(1024 * 1024);
 		let bitmap: RoaringTreemap = [1u64, 2, 3].into_iter().collect();
-		cache.insert_term(&scope(5, 9), "hello", Compacted::Bitmap(bitmap.clone()), None);
+		cache.insert_term(&scope(5, 9), "hello", Compacted::Bitmap(Arc::new(bitmap.clone())), None);
 		let hit = cache.term(&scope(5, 9), "hello").expect("the entry is cached");
-		assert!(matches!(&hit.compacted, Compacted::Bitmap(cached) if *cached == bitmap));
+		assert!(matches!(&hit.compacted, Compacted::Bitmap(cached) if **cached == bitmap));
 		assert!(cache.term(&scope(6, 9), "hello").is_none(), "another generation");
 		assert!(cache.term(&scope(5, 10), "hello").is_none(), "another incarnation");
 		assert!(cache.term(&scope(5, 9), "world").is_none(), "another term");
+	}
+
+	/// A clear empties the cache, which then fills again; a smaller bound
+	/// evicts down to it; a disabled cache stays empty.
+	#[test]
+	fn the_cache_clears_and_resizes() {
+		let cache = FullTextCache::new(16 * 1024 * 1024);
+		for doc in 0..100u64 {
+			let document = Arc::new(StoredDocument {
+				length: Some(doc),
+				terms: None,
+			});
+			cache.insert_document(&scope(5, 9), doc, document);
+		}
+		assert_eq!(cache.documents(), 100);
+		assert!(cache.weight() > 0);
+		cache.clear();
+		assert_eq!(cache.documents(), 0);
+		assert_eq!(cache.weight(), 0);
+		assert!(cache.document(&scope(5, 9), 3).is_none());
+		let bitmap: RoaringTreemap = [1u64, 2, 3].into_iter().collect();
+		cache.insert_term(&scope(5, 9), "hello", Compacted::Bitmap(bitmap), None);
+		assert!(cache.term(&scope(5, 9), "hello").is_some(), "the cache fills again");
+		cache.set_capacity(0);
+		assert_eq!(cache.weight(), 0, "a bound of zero evicts everything");
+
+		let disabled = FullTextCache::new(0);
+		disabled.set_capacity(1024 * 1024);
+		assert!(!disabled.enabled());
+		assert_eq!(disabled.weight(), 0);
+		disabled.clear();
 	}
 
 	/// A document's stored state is served to the scope it was cached under
@@ -488,7 +563,7 @@ mod tests {
 	/// the size is a power-of-two multiple of the minimum shard.
 	#[test]
 	fn a_heavy_term_is_kept() {
-		let blocks: Vec<_> = (0..1000u64)
+		let blocks: Vec<_> = (0..5000u64)
 			.map(|block| {
 				crate::ft::fulltext::PostingBlock::from_entries(
 					(0..256u64).map(|at| (block * 256 + at, 1 + at % 5, 10 + at % 30)),
@@ -510,12 +585,51 @@ mod tests {
 		}
 	}
 
+	/// The postings of a term every document of a ten-million-document index
+	/// carries are kept by a cache of the default size.
+	#[test]
+	fn a_term_every_document_of_a_ten_million_document_index_carries_is_kept() {
+		let blocks: Vec<_> = (0..39_063u64)
+			.map(|block| {
+				crate::ft::fulltext::PostingBlock::from_entries(
+					(0..256u64).map(|at| (block * 256 + at, 1 + at % 5, 60 + at % 40)),
+				)
+			})
+			.collect();
+		let postings = crate::kernels::postings::TermPostings::from_blocks(&blocks).unwrap();
+		assert!(postings.docs().len() >= 10_000_000, "{} documents", postings.docs().len());
+		assert!(postings.weight() > 32 * 1024 * 1024, "{} bytes", postings.weight());
+		assert!(postings.weight() <= MIN_SHARD_WEIGHT, "{} bytes", postings.weight());
+		let cache = FullTextCache::new(128 * 1024 * 1024);
+		cache.insert_term(&scope(1, 1), "common", Compacted::Postings(Arc::new(postings)), None);
+		assert!(cache.term(&scope(1, 1), "common").is_some(), "the default cache refused it");
+	}
+
+	/// The postings of a term most documents of a ten-million-document index
+	/// carry, six million entries, are kept by a cache of the default size.
+	#[test]
+	fn a_term_of_a_ten_million_document_index_is_kept() {
+		let blocks: Vec<_> = (0..23_438u64)
+			.map(|block| {
+				crate::ft::fulltext::PostingBlock::from_entries(
+					(0..256u64).map(|at| (block * 427 + at * 5 / 3, 1 + at % 5, 60 + at % 40)),
+				)
+			})
+			.collect();
+		let postings = crate::kernels::postings::TermPostings::from_blocks(&blocks).unwrap();
+		assert!(postings.docs().len() >= 6_000_000, "{} documents", postings.docs().len());
+		assert!(postings.weight() <= MIN_SHARD_WEIGHT, "{} bytes", postings.weight());
+		let cache = FullTextCache::new(128 * 1024 * 1024);
+		cache.insert_term(&scope(1, 1), "common", Compacted::Postings(Arc::new(postings)), None);
+		assert!(cache.term(&scope(1, 1), "common").is_some(), "the default cache refused it");
+	}
+
 	/// The postings of a term heavier than the cache admits are not kept, but
 	/// their documents are, and served to a reader of the documents alone; a
 	/// reader of the whole state finds nothing.
 	#[test]
 	fn the_documents_of_postings_too_heavy_to_keep_are_kept() {
-		let blocks: Vec<_> = (0..1000u64)
+		let blocks: Vec<_> = (0..5000u64)
 			.map(|block| {
 				crate::ft::fulltext::PostingBlock::from_entries(
 					(0..256u64).map(|at| (block * 256 + at, 1 + at % 5, 10 + at % 30)),
@@ -529,13 +643,15 @@ mod tests {
 		cache.insert_term(&scope(1, 1), "common", Compacted::Postings(Arc::clone(&postings)), None);
 		assert!(cache.term(&scope(1, 1), "common").is_none(), "the postings are refused");
 		let docs = cache.term_docs(&scope(1, 1), "common").expect("the documents are kept");
-		assert!(matches!(&docs.compacted, Compacted::Bitmap(cached) if cached == postings.docs()));
+		assert!(
+			matches!(&docs.compacted, Compacted::Bitmap(cached) if **cached == *postings.docs())
+		);
 		assert!(cache.term_docs(&scope(2, 1), "common").is_none(), "another generation");
 		// A term whose whole state is kept answers a reader of its documents too.
 		let bitmap: RoaringTreemap = [1u64, 2].into_iter().collect();
-		cache.insert_term(&scope(1, 1), "rare", Compacted::Bitmap(bitmap.clone()), None);
+		cache.insert_term(&scope(1, 1), "rare", Compacted::Bitmap(Arc::new(bitmap.clone())), None);
 		let docs = cache.term_docs(&scope(1, 1), "rare").expect("the state is kept");
-		assert!(matches!(&docs.compacted, Compacted::Bitmap(cached) if *cached == bitmap));
+		assert!(matches!(&docs.compacted, Compacted::Bitmap(cached) if **cached == bitmap));
 	}
 
 	/// One reader fills a term the cache lacks while another reader of it
@@ -544,7 +660,7 @@ mod tests {
 	/// A fill dropped unfinished leaves the term to the next reader.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 	async fn a_term_is_filled_by_one_reader_while_the_others_wait() {
-		let blocks: Vec<_> = (0..1000u64)
+		let blocks: Vec<_> = (0..5000u64)
 			.map(|block| {
 				crate::ft::fulltext::PostingBlock::from_entries(
 					(0..256u64).map(|at| (block * 256 + at, 1 + at % 5, 10 + at % 30)),
@@ -581,7 +697,7 @@ mod tests {
 			None,
 		);
 		let handed = waiter.await.unwrap();
-		assert!(matches!(&handed.compacted, Compacted::Bitmap(docs) if docs == postings.docs()));
+		assert!(matches!(&handed.compacted, Compacted::Bitmap(docs) if **docs == *postings.docs()));
 		assert!(cache.term_docs(&scope(1, 1), "common").is_some(), "the documents are kept");
 		// A term whose whole state is its documents, filled for a reader of its
 		// documents, answers a reader of its whole state too.
@@ -589,9 +705,15 @@ mod tests {
 			panic!("the reader fills the term");
 		};
 		let bitmap: RoaringTreemap = [7u64, 8].into_iter().collect();
-		fill.finish(&cache, &scope(1, 1), "bitmap", Compacted::Bitmap(bitmap.clone()), None);
+		fill.finish(
+			&cache,
+			&scope(1, 1),
+			"bitmap",
+			Compacted::Bitmap(Arc::new(bitmap.clone())),
+			None,
+		);
 		let whole = cache.term(&scope(1, 1), "bitmap").expect("the whole state is kept");
-		assert!(matches!(&whole.compacted, Compacted::Bitmap(cached) if *cached == bitmap));
+		assert!(matches!(&whole.compacted, Compacted::Bitmap(cached) if **cached == bitmap));
 	}
 
 	/// A cache of size zero holds nothing.
@@ -599,7 +721,7 @@ mod tests {
 	fn a_zero_sized_cache_holds_nothing() {
 		let cache = FullTextCache::new(0);
 		assert!(!cache.enabled());
-		cache.insert_term(&scope(1, 1), "hello", Compacted::Bitmap(RoaringTreemap::new()), None);
+		cache.insert_term(&scope(1, 1), "hello", Compacted::Bitmap(Arc::default()), None);
 		assert!(cache.term(&scope(1, 1), "hello").is_none());
 	}
 }

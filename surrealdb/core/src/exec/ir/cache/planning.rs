@@ -399,6 +399,13 @@ impl PlanningCatalog {
 		tracing::instrument(level = "trace", target = "surrealdb::core::exec::ir", skip_all)
 	)]
 	pub(crate) async fn load_pending(&self) -> anyhow::Result<bool> {
+		self.load_pending_with(true).await
+	}
+
+	/// [`Self::load_pending`], expanding full table clauses (`PERMISSIONS`, `FIELD`, `EVENT`,
+	/// `VIEW`) only when `full_table_clauses` is `true`; post-binding pure-read fills pass `false`
+	/// so bypassed or short-circuited table clauses do not pull in unreachable functions.
+	pub(crate) async fn load_pending_with(&self, full_table_clauses: bool) -> anyhow::Result<bool> {
 		let (pending, references, edge_code) = {
 			let mut state = self.lock();
 			(
@@ -414,10 +421,10 @@ impl PlanningCatalog {
 			self.load_referencing(&references).await?;
 		}
 		if edge_code {
-			self.load_edge_code().await?;
+			crate::exec::vm::out_of_line(|| self.load_edge_code()).await?;
 		}
 		if !pending.is_empty() {
-			self.load_reaching(pending).await?;
+			self.load_reaching_with(pending, full_table_clauses).await?;
 		}
 		Ok(true)
 	}
@@ -508,6 +515,28 @@ impl PlanningCatalog {
 	/// statement that reads at a `VERSION` stamp, as for every definition lookup.
 	pub(crate) fn table(&self, name: &TableName) -> CatalogAnswer<Arc<TableSnapshot>> {
 		self.table_answer(name, |snapshot, _, _| Arc::clone(snapshot))
+	}
+
+	/// The snapshot entry of `name`, defined or undefined, when the memo holds the table's
+	/// current catalog and neither a catalog change nor a `VERSION` stamp makes it unknown.
+	pub(crate) fn table_snapshot(&self, name: &TableName) -> Option<Arc<TableSnapshot>> {
+		let (ns, db) = self.ns_db?;
+		if self.read_stamp.is_some() {
+			return None;
+		}
+		let held = {
+			let state = self.lock();
+			if state.definitions_unknown() {
+				return None;
+			}
+			let entry = state.snapshot.as_ref()?.entry(name)?;
+			if !state.events.contains_key(name) || !state.views.contains_key(name) {
+				return None;
+			}
+			Arc::clone(entry)
+		};
+		self.txn.note_table_read(ns, db, name);
+		Some(held)
 	}
 
 	/// The events of the table `name`. `Absent` for a table the transaction's catalog does not
@@ -1036,7 +1065,9 @@ impl PlanningCatalog {
 	/// Reads whether a table of the database that can hold edges stores code a delete of one of
 	/// its records runs, once: from every table the database defines, the events, views and
 	/// `REFERENCE` fields of each that is not `TYPE NORMAL`, and the `REFERENCE` fields of the
-	/// database that can name one of its records.
+	/// database that can name one of its records. Whether a table defines a `REFERENCE` field is
+	/// read from the database's reference fields, which list every table that does, so no
+	/// table's other fields are compiled for it.
 	async fn load_edge_code(&self) -> anyhow::Result<()> {
 		let Some((ns, db)) = self.ns_db else {
 			return Ok(());
@@ -1054,12 +1085,7 @@ impl PlanningCatalog {
 				!crate::exec::catalog_deps::references_to(&references, Some(&table.name))
 					.is_empty() || !self.txn.all_tb_events(ns, db, &table.name, None).await?.is_empty()
 					|| !self.txn.all_tb_views(ns, db, &table.name, None).await?.is_empty()
-					|| self
-						.txn
-						.all_tb_fields(ns, db, &table.name, None)
-						.await?
-						.iter()
-						.any(|field| field.reference.is_some());
+					|| references.tables.iter().any(|(defining, _)| *defining == table.name);
 			if held {
 				break;
 			}
@@ -1084,7 +1110,15 @@ impl PlanningCatalog {
 
 	/// Loads `want` and everything its definitions reach, to a fixed point. Each round loads at
 	/// least one name that was not held, so the loop ends.
-	async fn load_reaching(&self, mut want: NameSet) -> anyhow::Result<()> {
+	async fn load_reaching(&self, want: NameSet) -> anyhow::Result<()> {
+		self.load_reaching_with(want, true).await
+	}
+
+	async fn load_reaching_with(
+		&self,
+		mut want: NameSet,
+		full_table_clauses: bool,
+	) -> anyhow::Result<()> {
 		let Some((ns, db)) = self.ns_db else {
 			return Ok(());
 		};
@@ -1115,8 +1149,12 @@ impl PlanningCatalog {
 			}
 			for table in &missing.tables {
 				if let Some(entry) = state.snapshot.as_ref().and_then(|s| s.entry(table)) {
-					let events = state.events.get(table).map_or(&[][..], |events| &events[..]);
-					want.extend(NameSet::from_table(entry, events));
+					if full_table_clauses {
+						let events = state.events.get(table).map_or(&[][..], |events| &events[..]);
+						want.extend(NameSet::from_table(entry, events));
+					} else {
+						want.extend(NameSet::from_indexes(entry));
+					}
 				}
 			}
 			for name in &missing.functions {

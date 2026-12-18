@@ -34,6 +34,8 @@
 mod admission;
 mod after_commit;
 mod builder;
+// LYNX PATCH (memory plan b5, #20): the datastore builder sets it.
+pub(crate) use builder::set_quiet_keepers;
 mod count;
 mod doc_ids;
 mod kind;
@@ -52,10 +54,13 @@ use std::time::Duration;
 #[cfg(all(test, feature = "kv-mem"))]
 pub(crate) use after_commit::unstarted;
 pub(crate) use after_commit::{RemoveFailedDefinition, StagedRebuild};
+#[cfg(all(test, feature = "kv-mem"))]
+pub(crate) use builder::waiting_heartbeats;
 pub(crate) use builder::{
-	AbortLocalBuild, BuildCompletion, BuildPass, BuildTasks, CleanUncommittedBuild, IndexBuilder,
-	IndexMutation, RebuildStaging, ResumeScope,
+	BuildCompletion, BuildPass, BuildTasks, CleanUncommittedBuild, IndexBuilder, IndexMutation,
+	RebuildStaging, ResumeScope, retire_index_locally,
 };
+pub(crate) use replay::entry_image;
 pub(crate) use state::filter_online_indexes;
 // Only the frozen-fixture corpus names this directly; the builder reaches a
 // primary appending through its ticket.

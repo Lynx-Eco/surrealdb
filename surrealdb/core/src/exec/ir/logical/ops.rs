@@ -523,6 +523,10 @@ pub(crate) struct SourceAttrs {
 	/// the statement is planned against does not define it: the statement writes, may change the
 	/// catalog, or runs after a change its planning cannot know.
 	pub(crate) may_be_defined: bool,
+	/// Whether the definitions of the table the read names may differ when it runs from those the
+	/// bind reads: the statement may change the catalog, the read follows a statement of its list
+	/// that may have, or the container runs after a change its planning cannot know.
+	pub(crate) catalog_may_change: bool,
 	/// Whether the read is nested in a statement that may change the catalog before it runs, so
 	/// it enforces the definitions it meets when it runs rather than any the bind inlined.
 	pub(crate) may_meet_change: bool,
@@ -928,7 +932,7 @@ impl WriteIndexes {
 		self.defs
 			.iter()
 			.filter(|index| !index.prepare_remove)
-			.map(|index| index.cols.len() + usize::from(index.count_cond.is_some()))
+			.map(|index| index.cols.len() + usize::from(index.guard_cond().is_some()))
 			.sum()
 	}
 }
@@ -1323,13 +1327,14 @@ pub(crate) struct EventShape {
 	/// The `WHEN` clause.
 	pub(crate) when: EventClause,
 	/// The `THEN` clauses. An `ASYNC` event's run in the drain, from the stored definition, and
-	/// are not clauses of the program: it states none.
+	/// are not clauses of the program: it states none. Nor does an event whose `WHEN` is never
+	/// truthy for the action (LYNX PATCH t_39b4c0daf8c7), as no record runs them.
 	pub(crate) then: Box<[EventClause]>,
 	/// Whether the `WHEN` clause is never truthy for the action the op is for
 	/// ([`when_never_fires`](super::stages::when_never_fires)), so that no record fires the event.
 	/// Stated only by the physical write-prune pass: `false` before the physical phase. A
-	/// dormant event's clauses stay regions of the op, whole, and its definition stays in
-	/// [`EventsAttrs::defs`].
+	/// dormant event's `WHEN` stays a region of the op, and its definition stays in
+	/// [`EventsAttrs::defs`]; it states no `THEN` clause (LYNX PATCH t_39b4c0daf8c7).
 	pub(crate) dormant: bool,
 }
 
@@ -1375,9 +1380,11 @@ impl EventsAttrs {
 		if self.events.len() != self.defs.definitions().len() {
 			return Some("the events state a shape for a definition other than each of theirs");
 		}
+		// LYNX PATCH (t_39b4c0daf8c7): an event whose `WHEN` is never truthy for the action states
+		// no `THEN` clause either ([`super::stages::never_fires`]).
 		let agree = self.defs.iter().zip(self.events.iter()).all(|(def, shape)| {
 			shape.then.len()
-				== if def.is_async() {
+				== if def.is_async() || super::stages::never_fires(def, self.action) {
 					0
 				} else {
 					def.then.len()
@@ -1823,6 +1830,11 @@ pub(crate) struct ProjectAttrs {
 	/// hosts one `FieldFrame(Computed)` region per field the shape derives, after the frame
 	/// regions of its columns ([`ComputedReadsShape::derived_regions`]).
 	pub(crate) judged: Option<Box<ComputedReadsShape>>,
+	/// For a layer whose columns are all unguarded `id[position]` derivations in the key-part
+	/// frame with `omit == 0` and `judged.is_none()`, the component position of each
+	/// `FieldShape::Single` column in order; `None` otherwise. When `Some`, the op owns no regions
+	/// (`region_kinds` is empty).
+	pub(crate) key_positions: Option<Box<[u32]>>,
 }
 
 impl ProjectAttrs {
@@ -2265,6 +2277,12 @@ pub(crate) struct LookupAttrs {
 	/// What a query trace does with the lookup, as the statement was marked
 	/// ([`crate::expr::logical::trace`]).
 	pub(crate) trace: crate::expr::logical::LookupTrace,
+	/// `($e = edge)`: the marker of a lookup whose run answers each record its last hop reaches
+	/// as `[record, { e: element }]` ([`crate::expr::logical::LogicalLookup::mark`]).
+	pub(crate) mark: Option<Strand>,
+	/// Whether the recursion's hop expressions read a field of the elements [`Self::mark`]
+	/// binds, so the lookup reads their records as one batch.
+	pub(crate) mark_reads: bool,
 }
 
 /// How the path of a recursion was written.
@@ -2293,6 +2311,90 @@ pub(crate) enum RecurseInstructionShape {
 	Shortest {
 		inclusive: bool,
 	},
+	/// A recursion with modifiers (`+until`, `+weight`, …), whose operands and regions the shape
+	/// says.
+	Modified {
+		modifiers: RecurseModifiersShape,
+	},
+}
+
+/// What a recursion with modifiers returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RecurseOutputShape {
+	Last,
+	Path,
+	Collect,
+	Levels,
+	Shortest,
+}
+
+/// Which nodes a recursion's paths may revisit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RecurseModeShape {
+	Walk,
+	Acyclic,
+	Simple,
+}
+
+/// The modifiers of a recursion, apart from their expressions.
+///
+/// After the source, the operands are, each when its flag is set and in this order: the target
+/// (of `+shortest=X`, or of an `+until` that names records rather than a condition), `+limit`,
+/// `+ranks`, `+budget`. After the body, the regions are, likewise: the `+until` condition,
+/// `+prune`, `+weight`, `+heuristic`. Each such region's element is the row of a hop
+/// ([`HopRow`]): the node the hop reaches is its row and current value, `$this` and `$next`, and
+/// `$from`, `$path`, `$target` and each name the body's markers bind (`->($e = road)`) are read
+/// off the hop's row. The body reads `$path` from the frame ([`HOP_PATH`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RecurseModifiersShape {
+	pub(crate) output: RecurseOutputShape,
+	pub(crate) mode: Option<RecurseModeShape>,
+	pub(crate) inclusive: bool,
+	pub(crate) each: bool,
+	pub(crate) target: bool,
+	pub(crate) limit: bool,
+	pub(crate) ranks: bool,
+	pub(crate) budget: bool,
+	pub(crate) until: bool,
+	pub(crate) prune: bool,
+	pub(crate) weight: bool,
+	pub(crate) heuristic: bool,
+	/// Whether the body reads `$path`, and so is evaluated once per path rather than per node.
+	pub(crate) body_reads_path: bool,
+	/// Whether a hop region reads `$path`.
+	pub(crate) hops_read_path: bool,
+	/// Whether the body's answer for a node may be kept and reused within one recursion: it
+	/// writes nothing, calls nothing and reads no `$path`.
+	pub(crate) memo: bool,
+	/// Whether every hop region writes nothing and calls nothing, so it judges a hop alike each
+	/// time it is evaluated over the same row.
+	pub(crate) hops_pure: bool,
+	/// Whether the body marks the elements of a lookup (`->($e = road)`). Such a body yields
+	/// each node it reaches as a pair `[node, marks]`, `marks` an object of the elements each
+	/// marker bound on the way to that node, and every pair is a hop of its own.
+	pub(crate) marks: bool,
+}
+
+/// The frame parameter a recursion's body reads `$path` from.
+pub(crate) const HOP_PATH: &str = "\u{0}hop_path";
+/// The name a recursion's hop region binds its element, the hop's row, to. No query can write it.
+pub(crate) const HOP_ROW: &str = "\u{0}hop";
+
+/// The row of one hop a recursion takes, the element its hop regions are evaluated over: an array
+/// holding, at each of these positions, the value a hop expression reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HopRow {
+	/// The node the hop reaches.
+	Next = 0,
+	/// The node the hop expanded from.
+	From = 1,
+	/// The nodes walked from the start up to the node reached, or `NONE` where no hop region
+	/// reads `$path`.
+	Path = 2,
+	/// The target of a single-target `+until`, or `NONE`.
+	Target = 3,
+	/// An object of the elements the body's markers bound on the hop, or `NONE`.
+	Marks = 4,
 }
 
 /// A recursion over the value of its source operand.
@@ -2306,6 +2408,23 @@ pub(crate) struct RecurseAttrs {
 	pub(crate) depth: Recurse,
 	pub(crate) form: RecursePathForm,
 	pub(crate) instruction: Option<RecurseInstructionShape>,
+}
+
+impl RecurseAttrs {
+	/// The number of regions after the body: one per hop expression of the modifiers.
+	pub(crate) fn hop_regions(&self) -> usize {
+		match &self.instruction {
+			Some(RecurseInstructionShape::Modified {
+				modifiers,
+			}) => {
+				usize::from(modifiers.until)
+					+ usize::from(modifiers.prune)
+					+ usize::from(modifiers.weight)
+					+ usize::from(modifiers.heuristic)
+			}
+			_ => 0,
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------------------------

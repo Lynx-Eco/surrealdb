@@ -774,7 +774,7 @@ impl Datastore {
 			if !lh.try_maintain_lease().await? {
 				return Ok(TableOutcome::LeaseLost);
 			}
-			let txn = Arc::new(dbs.transaction(TransactionType::Write).await?);
+			let txn = dbs.transaction(TransactionType::Write).await?;
 			let progress = txn.get_key(&target.key(), None).await?;
 			let requests =
 				txn.tb_migration_requests(target.ns, target.db, &target.tb, QUEUE_BATCH).await?;
@@ -949,7 +949,7 @@ impl Datastore {
 	/// A page that loses a retryable conflict to another writer (a user statement, or a node that
 	/// took the lease over) applied nothing; it is answered `false` after a short wait, and the
 	/// next page reads the state afresh. The job never makes a writer that beat it fail.
-	async fn page_committed(txn: &Transaction) -> Result<bool> {
+	async fn page_committed(txn: &Arc<Transaction>) -> Result<bool> {
 		match Self::commit_page(txn).await {
 			Ok(()) => Ok(true),
 			Err(e) if surrealdb_datastore::is_retryable_transaction_conflict(&e) => {
@@ -992,7 +992,7 @@ impl Datastore {
 	/// the table. Answers whether it was committed. No removal of the table is registered while
 	/// the commit is under way ([`surrealdb_datastore::triggers::TableRemovals`]).
 	async fn commit_unless_removing(
-		txn: &Transaction,
+		txn: &Arc<Transaction>,
 		state: &TableMigrationState,
 		removals: &surrealdb_datastore::triggers::TableRemovals,
 		table: &surrealdb_datastore::triggers::FencedTable,
@@ -1048,7 +1048,7 @@ impl Datastore {
 
 	/// Commit a page; a page whose progress moved under it commits nothing and is not an error,
 	/// since the next page reads the progress again.
-	async fn commit_page(txn: &Transaction) -> Result<()> {
+	async fn commit_page(txn: &Arc<Transaction>) -> Result<()> {
 		match txn.commit().await {
 			Ok(()) => Ok(()),
 			Err(e) if crate::kvs::is_conditional_write_conflict(&e) => {

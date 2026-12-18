@@ -10,7 +10,8 @@ use crate::catalog::{DatabaseId, IndexId, NamespaceId, TableId};
 use crate::docids::DocId;
 use crate::trees::hnsw::ElementId;
 use crate::trees::knn::Ids64;
-use crate::trees::vector::SharedVector;
+use crate::trees::slab::Slab;
+use crate::trees::vector::{SharedVector, WeakSharedVector};
 use crate::val::RecordIdKey;
 
 pub(super) type HnswCacheIndex = (NamespaceId, DatabaseId, TableId, IndexId, u16);
@@ -113,7 +114,6 @@ impl TrackedIds {
 		ids
 	}
 
-	#[cfg(test)]
 	fn len(&self) -> u64 {
 		self.0.iter().map(|shard| shard.read().len()).sum()
 	}
@@ -149,7 +149,6 @@ impl IdsPerIndex {
 		self.0.entry(index).or_default().shard(element_id).write().insert(element_id);
 	}
 
-	#[cfg(test)]
 	fn len(
 		&self,
 		namespace_id: NamespaceId,
@@ -207,8 +206,15 @@ impl IdsPerIndex {
 	}
 }
 
+/// The slab of an index's vectors, by element id.
+pub(super) type VectorSlab = Slab<WeakSharedVector>;
+
+/// The slab of each index's vectors, which the cache's entries are mirrored into.
+type Slabs = Arc<DashMap<HnswCacheIndex, Arc<VectorSlab>, ahash::RandomState>>;
+
 #[derive(Clone)]
 struct HnswCacheLifecycle {
+	slabs: Slabs,
 	indexes: IdsPerIndex,
 	doc_set_indexes: IdsPerIndex,
 	doc_id_indexes: IdsPerIndex,
@@ -224,7 +230,12 @@ impl Lifecycle<HnswCacheKey, HnswCacheValue> for HnswCacheLifecycle {
 		// or an overweight insert is rejected, and NOT when an existing key's
 		// value is replaced in place.
 		match *key {
-			HnswCacheKey::Vector(key) => self.indexes.evict_element(key),
+			HnswCacheKey::Vector(key) => {
+				if let Some(slab) = self.slabs.get(&(key.0, key.1, key.2, key.3, key.4)) {
+					slab.clear(key.5);
+				}
+				self.indexes.evict_element(key)
+			}
 			HnswCacheKey::DocSet(key) => self.doc_set_indexes.evict_element(key),
 			HnswCacheKey::DocId(key) => self.doc_id_indexes.evict_element(key),
 		}
@@ -247,6 +258,11 @@ struct Inner {
 		DefaultHashBuilder,
 		HnswCacheLifecycle,
 	>,
+	/// Each index's vectors by element id, answering lookups without hashing the cache key.
+	///
+	/// A slab holds no vector of its own, only a weak handle on the one the cache holds, so the
+	/// cache's budget alone bounds what is resident.
+	slabs: Slabs,
 	/// For each index, the set of element ids that have been cached.
 	/// This allows efficient bulk removal of all vectors for an index without
 	/// iterating through the entire cache.
@@ -263,7 +279,9 @@ impl VectorCache {
 		let indexes = IdsPerIndex::default();
 		let doc_set_indexes = IdsPerIndex::default();
 		let doc_id_indexes = IdsPerIndex::default();
+		let slabs = Slabs::default();
 		let lifecycle = HnswCacheLifecycle {
+			slabs: Arc::clone(&slabs),
 			indexes: indexes.clone(),
 			doc_set_indexes: doc_set_indexes.clone(),
 			doc_id_indexes: doc_id_indexes.clone(),
@@ -278,10 +296,20 @@ impl VectorCache {
 				DefaultHashBuilder::default(),
 				lifecycle,
 			),
+			slabs,
 			indexes,
 			doc_set_indexes,
 			doc_id_indexes,
 		}))
+	}
+
+	/// The slab of `index`'s vectors, created on first use. It stays the one the cache keeps
+	/// current, emptied but never replaced, by [`Self::remove_index`].
+	pub(super) fn slab(&self, index: HnswCacheIndex) -> Arc<VectorSlab> {
+		if let Some(slab) = self.0.slabs.get(&index) {
+			return Arc::clone(&slab);
+		}
+		Arc::clone(&self.0.slabs.entry(index).or_default())
 	}
 
 	/// Inserts a vector into the cache, tracking it in the per-index element set.
@@ -308,6 +336,8 @@ impl VectorCache {
 			format_version,
 			element_id,
 		);
+		let slab = self.slab((namespace_id, database_id, table_id, index_id, format_version));
+		slab.set(element_id, vector.downgrade());
 		self.0.cache.insert(HnswCacheKey::Vector(key), HnswCacheValue::Vector(vector));
 	}
 
@@ -354,6 +384,11 @@ impl VectorCache {
 			format_version,
 			element_id,
 		);
+		if let Some(slab) =
+			self.0.slabs.get(&(namespace_id, database_id, table_id, index_id, format_version))
+		{
+			slab.clear(element_id);
+		}
 		self.0.cache.remove(&HnswCacheKey::Vector((
 			namespace_id,
 			database_id,
@@ -467,6 +502,13 @@ impl VectorCache {
 		format_version: u16,
 	) {
 		let mut count = 0;
+		// The slab is emptied and kept: whoever holds it, the resident index included, goes on
+		// reading and filling the one the cache maintains.
+		if let Some(slab) =
+			self.0.slabs.get(&(namespace_id, database_id, table_id, index_id, format_version))
+		{
+			slab.clear_all();
+		}
 		if let Some(elements_ids) = self.0.indexes.remove_index(
 			namespace_id,
 			database_id,
@@ -537,6 +579,27 @@ impl VectorCache {
 			}
 		}
 	}
+
+	/// Total cached entries tracked across all HNSW cache families for one
+	/// index at one stored format version.
+	pub(crate) fn entry_count(
+		&self,
+		namespace_id: NamespaceId,
+		database_id: DatabaseId,
+		table_id: TableId,
+		index_id: IndexId,
+		format_version: u16,
+	) -> u64 {
+		self.0.indexes.len(namespace_id, database_id, table_id, index_id, format_version)
+			+ self.0.doc_set_indexes.len(
+				namespace_id,
+				database_id,
+				table_id,
+				index_id,
+				format_version,
+			) + self.0.doc_id_indexes.len(namespace_id, database_id, table_id, index_id, format_version)
+	}
+
 	#[cfg(test)]
 	pub(super) async fn len(
 		&self,
@@ -569,9 +632,28 @@ impl VectorCache {
 		)))
 	}
 
-	#[cfg(test)]
-	fn weight(&self) -> u64 {
+	/// The bytes the cache holds now, as its weigher counts them.
+	pub(crate) fn weight(&self) -> u64 {
 		self.0.cache.weight()
+	}
+
+	/// Drops every entry of every index, each from its index's tracked ids as
+	/// an eviction does, so a later [`Self::remove_index`] stays exact. The
+	/// next read of an entry reads the store. An entry inserted while this
+	/// runs may stay.
+	pub(crate) fn clear(&self) {
+		for (key, _) in self.0.cache.drain() {
+			match key {
+				HnswCacheKey::Vector(key) => self.0.indexes.evict_element(key),
+				HnswCacheKey::DocSet(key) => self.0.doc_set_indexes.evict_element(key),
+				HnswCacheKey::DocId(key) => self.0.doc_id_indexes.evict_element(key),
+			}
+		}
+	}
+
+	/// Bounds the cache to `cache_size` bytes, evicting what is over it.
+	pub(crate) fn set_capacity(&self, cache_size: u64) {
+		self.0.cache.set_capacity(cache_size);
 	}
 
 	#[cfg(test)]
@@ -751,6 +833,34 @@ mod tests {
 		}
 	}
 
+	/// The slab an index's readers hold follows the cache through inserts, removals and the
+	/// removal of the whole index, and stays the slab that later inserts fill.
+	#[tokio::test]
+	async fn the_slab_follows_the_cache_and_survives_index_removal() {
+		let cache = VectorCache::new(1024 * 1024);
+		let (namespace_id, database_id, table_id, index_id) =
+			(NamespaceId(1), DatabaseId(2), TableId(3), IndexId(4));
+		let index = (namespace_id, database_id, table_id, index_id, 0u16);
+		let slab = cache.slab(index);
+		let held = |id: ElementId| slab.read(id, WeakSharedVector::upgrade);
+		let vector = SharedVector::from(Vector::F32(Array1::from_vec(vec![1.0, 2.0, 3.0, 4.0])));
+
+		cache.insert(namespace_id, database_id, table_id, index_id, 0, 3, vector.clone()).await;
+		assert_eq!(held(3), Some(vector.clone()));
+		assert_eq!(held(4), None);
+
+		cache.remove(namespace_id, database_id, table_id, index_id, 0, 3).await;
+		assert_eq!(held(3), None);
+
+		cache.insert(namespace_id, database_id, table_id, index_id, 0, 3, vector.clone()).await;
+		cache.remove_index(namespace_id, database_id, table_id, index_id, 0).await;
+		assert_eq!(held(3), None);
+
+		cache.insert(namespace_id, database_id, table_id, index_id, 0, 5, vector.clone()).await;
+		assert_eq!(held(5), Some(vector));
+		assert!(Arc::ptr_eq(&slab, &cache.slab(index)));
+	}
+
 	#[tokio::test]
 	async fn test_remove_index_is_scoped_to_format_version() {
 		let cache = VectorCache::new(1024 * 1024);
@@ -792,6 +902,51 @@ mod tests {
 		assert!(!cache.contains(namespace_id, database_id, table_id, index_id, 1, 8).await);
 		assert!(cache.get_doc_set(rebuilt, 8, None).await.is_none());
 		assert!(cache.get_doc_id(rebuilt, 12, Some(1)).await.is_none());
+	}
+
+	/// A clear drops every family's entries of every index and their tracked
+	/// ids, and the cache fills again afterwards; a smaller bound evicts down to
+	/// it.
+	#[tokio::test]
+	async fn test_clear_and_resize() {
+		let cache = VectorCache::new(1024 * 1024);
+		let (namespace_id, database_id, table_id) = (NamespaceId(1), DatabaseId(2), TableId(3));
+		for index_id in [IndexId(4), IndexId(5)] {
+			let index = (namespace_id, database_id, table_id, index_id, 0u16);
+			for i in 0..10u64 {
+				let vector = SharedVector::from(Vector::F32(Array1::from_vec(vec![i as f32; 4])));
+				cache.insert(namespace_id, database_id, table_id, index_id, 0, i, vector).await;
+				cache.insert_doc_set(index, i, None, Ids64::One(i)).await;
+				cache.insert_doc_id(index, i, Some(1), RecordIdKey::Number(i as i64)).await;
+			}
+		}
+		assert!(cache.weight() > 0);
+
+		cache.clear();
+		assert_eq!(cache.weight(), 0);
+		for index_id in [IndexId(4), IndexId(5)] {
+			let index = (namespace_id, database_id, table_id, index_id, 0u16);
+			assert!(!cache.contains(namespace_id, database_id, table_id, index_id, 0, 3).await);
+			assert!(cache.get_doc_set(index, 3, None).await.is_none());
+			assert!(cache.get_doc_id(index, 3, Some(1)).await.is_none());
+			assert_eq!(cache.len(namespace_id, database_id, table_id, index_id, 0).await, 0);
+			assert_eq!(
+				cache.doc_set_len(namespace_id, database_id, table_id, index_id, 0).await,
+				0
+			);
+			assert_eq!(cache.doc_id_len(namespace_id, database_id, table_id, index_id, 0).await, 0);
+		}
+
+		for i in 0..100u64 {
+			let vector = SharedVector::from(Vector::F32(Array1::from_vec(vec![i as f32; 128])));
+			cache.insert(namespace_id, database_id, table_id, IndexId(4), 0, i, vector).await;
+		}
+		assert!(cache.contains(namespace_id, database_id, table_id, IndexId(4), 0, 99).await);
+		cache.set_capacity(4096);
+		assert!(cache.capacity() < 1024 * 1024, "the bound moved down");
+		assert!(cache.weight() <= cache.capacity());
+		let tracked = cache.len(namespace_id, database_id, table_id, IndexId(4), 0).await;
+		assert!(tracked < 100, "the evicted vectors left the tracked ids");
 	}
 
 	#[tokio::test]

@@ -113,11 +113,15 @@ where
 					// it on the response on the way out so the outer
 					// metrics layer can attribute the per-request
 					// telemetry (HttpRequestEvent + NetworkBytesEvent)
-					// without reaching back into request state.
-					let ctx = HttpRequestEventCtx::from(&sess);
+					// without reaching back into request state. Anonymous
+					// requests carry no ctx; the metrics layer falls back
+					// to `HttpRequestEventCtx::default()`.
+					let ctx = (!sess.au.is_anon()).then(|| HttpRequestEventCtx::from(&sess));
 					parts.extensions.insert(sess);
 					let mut response = inner.call(Request::from_parts(parts, body)).await?;
-					response.extensions_mut().insert(ctx);
+					if let Some(ctx) = ctx {
+						response.extensions_mut().insert(ctx);
+					}
 					// A cookie the session could not be built from is cleared,
 					// unless the handler already set one (a fresh sign-in).
 					if clear_cookie && !sets_session_cookie(response.headers()) {

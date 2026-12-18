@@ -1,4 +1,5 @@
 use std::env;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -52,6 +53,168 @@ pub static HTTP_MAX_API_BODY_SIZE: LazyLock<usize> =
 /// allow; this one bounds every upload, signed or not.
 pub static HTTP_MAX_BUCKET_BODY_SIZE: LazyLock<usize> =
 	lazy_env_parse!(bytes, "SURREAL_HTTP_MAX_BUCKET_BODY_SIZE", usize, 5 << 30);
+
+/// Where `PUT /kvexport/exports/{id}` writes an export, as a bucket backend URL
+/// (default: none, which makes the route answer `501`).
+///
+/// The URL is in the grammar of `DEFINE BUCKET ... BACKEND` and is opened
+/// through the datastore's bucket store provider. Credentials come from the
+/// process environment, or from the URL itself, and are hidden wherever the URL
+/// is shown: only its scheme, host, path and `region`, `prefix`, `anonymous`,
+/// `use_emulator` and `lowercase_paths` parameters are. A destination that keeps
+/// its objects in memory is refused, because its objects would be gone when the
+/// export ends, and so is a `global://` one, because every bucket a database
+/// defines there is served by the same store.
+pub static KVEXPORT_DESTINATION: LazyLock<Option<String>> = LazyLock::new(|| {
+	env::var("SURREAL_KVEXPORT_DESTINATION")
+		.ok()
+		.map(|url| url.trim().to_owned())
+		.filter(|url| !url.is_empty())
+});
+
+/// How `PUT /kvexport/exports/{id}` compresses the chunk objects it writes
+/// (default: `zstd`).
+///
+/// `zstd` writes format 3: format 1's objects with every chunk object compressed
+/// as one zstd frame at level 1, which an importer that reads only format 1
+/// refuses as an unknown format. `none` writes format 1, for such an importer.
+/// The value is read with surrounding whitespace removed and in any case; an
+/// empty value is the default. Any other value,
+/// including one that is not UTF-8, is an error: a server whose export routes are
+/// enabled refuses to start, and any other server warns and refuses every export.
+pub static KVEXPORT_COMPRESSION: LazyLock<Result<KvexportCompression, String>> =
+	LazyLock::new(|| kvexport_compression_var(env::var("SURREAL_KVEXPORT_COMPRESSION")));
+
+/// How an export compresses its chunk objects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvexportCompression {
+	/// Chunk objects are written as they are encoded: format 1.
+	None,
+	/// Each chunk object is one zstd frame at level 1: format 3.
+	#[default]
+	Zstd,
+}
+
+/// Parses [`KVEXPORT_COMPRESSION`] from the environment variable as read. A value
+/// that is not UTF-8 names no compression, and is refused rather than read as
+/// unset.
+fn kvexport_compression_var(
+	var: Result<String, env::VarError>,
+) -> Result<KvexportCompression, String> {
+	match var {
+		Ok(raw) => kvexport_compression(Some(&raw)),
+		Err(env::VarError::NotPresent) => kvexport_compression(None),
+		Err(env::VarError::NotUnicode(raw)) => Err(format!(
+			"SURREAL_KVEXPORT_COMPRESSION={raw:?} is not UTF-8, so not a compression; use none or zstd"
+		)),
+	}
+}
+
+/// Parses [`KVEXPORT_COMPRESSION`] from its raw value.
+fn kvexport_compression(raw: Option<&str>) -> Result<KvexportCompression, String> {
+	let Some(raw) = raw else {
+		return Ok(KvexportCompression::default());
+	};
+	let value = raw.trim();
+	if value.is_empty() {
+		Ok(KvexportCompression::default())
+	} else if value.eq_ignore_ascii_case("none") {
+		Ok(KvexportCompression::None)
+	} else if value.eq_ignore_ascii_case("zstd") {
+		Ok(KvexportCompression::Zstd)
+	} else {
+		Err(format!("SURREAL_KVEXPORT_COMPRESSION={raw:?} is not a compression; use none or zstd"))
+	}
+}
+
+/// The size a keyspace export closes a chunk at when its request names none
+/// (default: 64 MiB). It is held between [`KVEXPORT_MIN_CHUNK_BYTES`] and
+/// [`KVEXPORT_MAX_CHUNK_BYTES`], and a value that is not a size takes the
+/// default with a warning.
+///
+/// A chunk streams to a multipart upload, so the size does not bound the memory
+/// a chunk holds, but an export keeps a record of every chunk and ends `failed`
+/// beyond 262144 of them, so the size also bounds the keyspace an export can
+/// carry: 16 TiB at 64 MiB. 64 MiB keeps an export of a terabyte to about
+/// sixteen thousand objects, which a bucket lists and an importer fetches
+/// without strain, and bounds what a chunk that is uploaded again repeats.
+pub static KVEXPORT_CHUNK_BYTES: LazyLock<usize> = LazyLock::new(|| {
+	kvexport_chunk_bytes(env::var("SURREAL_KVEXPORT_CHUNK_BYTES").ok().as_deref())
+});
+
+/// The default of [`KVEXPORT_CHUNK_BYTES`].
+const KVEXPORT_DEFAULT_CHUNK_BYTES: usize = 64 << 20;
+
+/// The smallest chunk size an export may ask for. Smaller chunks only multiply
+/// the objects the destination holds and an importer fetches.
+pub(crate) const KVEXPORT_MIN_CHUNK_BYTES: usize = 1 << 20;
+
+/// The largest chunk size an export may ask for. A chunk streams to a multipart
+/// upload, so its size does not bound memory; the ceiling bounds how much a
+/// failed chunk repeats and how long a single object is in flight.
+pub(crate) const KVEXPORT_MAX_CHUNK_BYTES: usize = 1 << 30;
+
+/// Resolves the configured default chunk size.
+///
+/// The value is read as a `u128`, the width the size parser accumulates in, and
+/// held between the bounds before it is narrowed, so a size past `usize` is
+/// clamped to the ceiling rather than read as unparseable.
+fn kvexport_chunk_bytes(configured: Option<&str>) -> usize {
+	use common::str::ParseBytes;
+
+	let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
+		return KVEXPORT_DEFAULT_CHUNK_BYTES;
+	};
+	let Ok(bytes) = raw.parse_bytes::<u128>() else {
+		warn!(
+			"SURREAL_KVEXPORT_CHUNK_BYTES={raw:?} is not a size; using {KVEXPORT_DEFAULT_CHUNK_BYTES} bytes"
+		);
+		return KVEXPORT_DEFAULT_CHUNK_BYTES;
+	};
+	// The ceiling fits every pointer width this builds for, so the narrowing
+	// cannot truncate.
+	bytes.clamp(KVEXPORT_MIN_CHUNK_BYTES as u128, KVEXPORT_MAX_CHUNK_BYTES as u128) as usize
+}
+
+/// How long a keyspace export may run before it is ended (default: 6 hours).
+///
+/// The export holds one snapshot of the source for its whole run, and the
+/// source's storage keeps every version that snapshot can read until it ends, so
+/// the lease is what bounds that cost when a caller forgets an export. It is held
+/// between [`KVEXPORT_MIN_DURATION`] and [`KVEXPORT_MAX_DURATION_CEILING`], and a
+/// value that is not a non-zero duration takes the default with a warning.
+pub static KVEXPORT_MAX_DURATION: LazyLock<Duration> = LazyLock::new(|| {
+	kvexport_max_duration(env::var("SURREAL_KVEXPORT_MAX_DURATION").ok().as_deref())
+});
+
+/// The default of [`KVEXPORT_MAX_DURATION`].
+const KVEXPORT_DEFAULT_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The shortest lease an export may be given.
+pub(crate) const KVEXPORT_MIN_DURATION: Duration = Duration::from_secs(1);
+
+/// The longest lease an export may be given. It keeps the deadline an export
+/// computes from its start within what a clock instant can hold, and a snapshot
+/// held for longer is a cost no export should silently impose.
+pub(crate) const KVEXPORT_MAX_DURATION_CEILING: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Resolves the configured lease.
+fn kvexport_max_duration(configured: Option<&str>) -> Duration {
+	let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
+		return KVEXPORT_DEFAULT_DURATION;
+	};
+	match surrealdb_cnf::parse_duration(raw) {
+		Ok(duration) if !duration.is_zero() => {
+			duration.clamp(KVEXPORT_MIN_DURATION, KVEXPORT_MAX_DURATION_CEILING)
+		}
+		_ => {
+			warn!(
+				"SURREAL_KVEXPORT_MAX_DURATION={raw:?} is not a non-zero duration; using {KVEXPORT_DEFAULT_DURATION:?}"
+			);
+			KVEXPORT_DEFAULT_DURATION
+		}
+	}
+}
 
 /// The maximum HTTP body size of the HTTP /rpc endpoint (default: 4 MiB)
 pub static HTTP_MAX_RPC_BODY_SIZE: LazyLock<usize> =
@@ -167,6 +330,20 @@ fn grpc_message_size(configured: Option<&str>) -> usize {
 	bounded as usize
 }
 
+/// The maximum number of client-managed transactions the gRPC transport holds
+/// open at once, across every attached session (default: 4096).
+///
+/// [`MAX_TRANSACTIONS_PER_SESSION`] bounds one session, but attaching a session
+/// is available before authentication and the session map is process-global,
+/// so a per-session count alone lets the total grow with
+/// [`GRPC_MAX_ATTACHED_SESSIONS`]. This bounds the total, and so the storage
+/// transactions an unauthenticated caller can pin. A `BeginTransaction` over
+/// the limit is refused; capacity returns as transactions commit, cancel, or
+/// have their session detached. The value is not clamped: 0 refuses every
+/// `BeginTransaction` on the server.
+pub static GRPC_MAX_TRANSACTIONS: LazyLock<usize> =
+	lazy_env_parse!("SURREAL_GRPC_MAX_TRANSACTIONS", usize, 4096);
+
 /// The maximum number of explicitly attached sessions the gRPC transport will
 /// retain at once (default: 16384).
 ///
@@ -241,6 +418,43 @@ pub static MEMORY_THRESHOLD_UNHEALTHY_AFTER: LazyLock<Option<Duration>> = LazyLo
 /// the cap is refused with an error; nothing is queued.
 pub static WEBSOCKET_MAX_CONCURRENT_STREAMS: LazyLock<usize> =
 	lazy_env_parse!("SURREAL_WEBSOCKET_MAX_CONCURRENT_STREAMS", usize, 32);
+
+/// The maximum number of ordinary RPC requests a single WebSocket connection
+/// may have in flight at once (default: 64), never fewer than 1.
+///
+/// Unlike [`WEBSOCKET_MAX_CONCURRENT_STREAMS`], which refuses excess streaming
+/// requests outright, this bound applies backpressure: once a connection holds
+/// this many in-flight request handlers, its read loop stops reading further
+/// frames from the socket until an in-flight request finishes and hands its
+/// response off.
+pub static WEBSOCKET_MAX_CONCURRENT_REQUESTS: LazyLock<usize> = LazyLock::new(|| {
+	static CONFIGURED: LazyLock<usize> =
+		lazy_env_parse!("SURREAL_WEBSOCKET_MAX_CONCURRENT_REQUESTS", usize, 64);
+	(*CONFIGURED).max(1)
+});
+
+/// The maximum aggregate byte size of in-flight request payloads retained on a
+/// single WebSocket connection before the read loop pauses reading further
+/// frames (default: 16 MiB), never fewer than 1 byte.
+pub static WEBSOCKET_MAX_INFLIGHT_BYTES: LazyLock<usize> = LazyLock::new(|| {
+	static CONFIGURED: LazyLock<usize> =
+		lazy_env_parse!(bytes, "SURREAL_WEBSOCKET_MAX_INFLIGHT_BYTES", usize, 16 << 20);
+	(*CONFIGURED).max(1)
+});
+
+/// The maximum aggregate byte size of encoded responses queued or waiting to
+/// be written on a single WebSocket connection (default: 16 MiB), never fewer
+/// than 1 byte.
+///
+/// Bounds outbound response memory alongside [`WEBSOCKET_RESPONSE_CHANNEL_SIZE`]:
+/// handlers reserve capacity from this budget before encoding a response, and
+/// the read loop pauses reading new requests while the budget is full.
+pub static WEBSOCKET_MAX_QUEUED_BYTES: LazyLock<usize> = LazyLock::new(|| {
+	static CONFIGURED: LazyLock<usize> =
+		lazy_env_parse!(bytes, "SURREAL_WEBSOCKET_MAX_QUEUED_BYTES", usize, 16 << 20);
+	let max_permits = (u32::MAX as usize).min(tokio::sync::Semaphore::MAX_PERMITS);
+	(*CONFIGURED).clamp(1, max_permits)
+});
 
 /// The maximum number of concurrently open client-managed transactions on a
 /// WebSocket connection's implicit default session (default: 64). Bounds
@@ -330,21 +544,156 @@ pub static HTTP_MAX_IMPORT_BODY_SIZE: LazyLock<usize> =
 pub static HTTP_MAX_MCP_BODY_SIZE: LazyLock<usize> =
 	lazy_env_parse!(bytes, "SURREAL_HTTP_MAX_MCP_BODY_SIZE", usize, 4 << 20);
 
-/// Specifies the frequency with which ping messages are sent to the client
-pub const WEBSOCKET_PING_FREQUENCY: Duration = Duration::from_secs(5);
+/// How often keepalive ping frames are sent on an open WebSocket connection
+/// (`SURREAL_WEBSOCKET_PING_FREQUENCY`; default: `5s`).
+///
+/// Accepts plain seconds (`5`) or SurrealQL duration syntax (`500ms`, `15s`,
+/// `1m`). Clamped between [`WEBSOCKET_MIN_PING_FREQUENCY`] and
+/// [`WEBSOCKET_MAX_DURATION_CEILING`]; zero or an unparseable value logs a
+/// warning and falls back to the default.
+pub static WEBSOCKET_PING_FREQUENCY: LazyLock<Duration> = LazyLock::new(|| {
+	websocket_ping_frequency(env::var("SURREAL_WEBSOCKET_PING_FREQUENCY").ok().as_deref())
+});
+
+/// Default keepalive ping cadence for WebSocket connections.
+pub(crate) const WEBSOCKET_DEFAULT_PING_FREQUENCY: Duration = Duration::from_secs(5);
+
+/// Shortest keepalive ping cadence permitted, avoiding busy-spin timers.
+pub(crate) const WEBSOCKET_MIN_PING_FREQUENCY: Duration = Duration::from_millis(10);
+
+/// Longest WebSocket timer duration permitted, keeping deadline arithmetic
+/// well inside what `Instant` can represent.
+pub(crate) const WEBSOCKET_MAX_DURATION_CEILING: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+fn is_disabled_setting(raw: &str) -> bool {
+	raw == "0"
+		|| raw.eq_ignore_ascii_case("off")
+		|| raw.eq_ignore_ascii_case("none")
+		|| raw.eq_ignore_ascii_case("false")
+}
+
+fn websocket_ping_frequency(configured: Option<&str>) -> Duration {
+	let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
+		return WEBSOCKET_DEFAULT_PING_FREQUENCY;
+	};
+	match surrealdb_cnf::parse_duration(raw) {
+		Ok(duration) if !duration.is_zero() => {
+			duration.clamp(WEBSOCKET_MIN_PING_FREQUENCY, WEBSOCKET_MAX_DURATION_CEILING)
+		}
+		_ => {
+			warn!(
+				"SURREAL_WEBSOCKET_PING_FREQUENCY={raw:?} is not a non-zero duration; using {WEBSOCKET_DEFAULT_PING_FREQUENCY:?}"
+			);
+			WEBSOCKET_DEFAULT_PING_FREQUENCY
+		}
+	}
+}
+
+/// How many consecutive keepalive ping intervals may elapse without receiving
+/// any frame (`Pong`, `Ping`, `Text`, or `Binary`) from the client before the
+/// WebSocket connection is closed (`SURREAL_WEBSOCKET_MAX_MISSED_PONGS`;
+/// default: `3`, i.e. 15s at the default 5s ping cadence).
+///
+/// Setting this to `0` (or `off` / `none` / `false`) disables the pong
+/// deadline. Unparseable values log a warning and fall back to the default.
+pub static WEBSOCKET_MAX_MISSED_PONGS: LazyLock<Option<NonZeroU32>> = LazyLock::new(|| {
+	websocket_max_missed_pongs(env::var("SURREAL_WEBSOCKET_MAX_MISSED_PONGS").ok().as_deref())
+});
+
+/// Default number of unanswered ping intervals tolerated before closing a
+/// WebSocket connection.
+pub(crate) const WEBSOCKET_DEFAULT_MAX_MISSED_PONGS: NonZeroU32 = NonZeroU32::new(3).unwrap();
+
+fn websocket_max_missed_pongs(configured: Option<&str>) -> Option<NonZeroU32> {
+	let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
+		return Some(WEBSOCKET_DEFAULT_MAX_MISSED_PONGS);
+	};
+	if is_disabled_setting(raw) {
+		return None;
+	}
+	match raw.parse::<u128>() {
+		Ok(0) => None,
+		Ok(n) => NonZeroU32::new(n.min(u32::MAX as u128) as u32),
+		Err(_) => {
+			warn!(
+				"SURREAL_WEBSOCKET_MAX_MISSED_PONGS={raw:?} is not a count; using {}",
+				WEBSOCKET_DEFAULT_MAX_MISSED_PONGS
+			);
+			Some(WEBSOCKET_DEFAULT_MAX_MISSED_PONGS)
+		}
+	}
+}
+
+/// How long a WebSocket connection may go without receiving an RPC message
+/// (`Text` or `Binary`) while holding no active `LIVE` queries or in-flight
+/// RPCs before the server closes it (`SURREAL_WEBSOCKET_IDLE_TIMEOUT`;
+/// default: disabled).
+///
+/// Server keepalive pings and client `Pong` replies keep intermediate load
+/// balancers' stream-idle timers alive indefinitely, so operators can set this
+/// timeout (plain seconds such as `300` or SurrealQL duration syntax such as
+/// `5m`) to reclaim leaked idle sockets without disconnecting clients waiting
+/// on active live queries. Setting `0` / `0s` / `off` / `none` / `false`
+/// leaves the idle timeout disabled.
+pub static WEBSOCKET_IDLE_TIMEOUT: LazyLock<Option<Duration>> = LazyLock::new(|| {
+	websocket_idle_timeout(env::var("SURREAL_WEBSOCKET_IDLE_TIMEOUT").ok().as_deref())
+});
+
+fn websocket_idle_timeout(configured: Option<&str>) -> Option<Duration> {
+	let raw = configured.map(str::trim).filter(|raw| !raw.is_empty())?;
+	if is_disabled_setting(raw) {
+		return None;
+	}
+	match surrealdb_cnf::parse_duration(raw) {
+		Ok(duration) if duration.is_zero() => None,
+		Ok(duration) => Some(duration.min(WEBSOCKET_MAX_DURATION_CEILING)),
+		Err(_) => {
+			warn!("SURREAL_WEBSOCKET_IDLE_TIMEOUT={raw:?} is not a duration; leaving disabled");
+			None
+		}
+	}
+}
+
+/// Maximum number of concurrent WebSocket connections this instance will accept
+/// across WebSocket endpoints (`SURREAL_WEBSOCKET_MAX_CONNECTIONS`; default:
+/// unlimited).
+///
+/// Once the cap is reached, further WebSocket upgrade requests are refused
+/// before upgrading with `503 Service Unavailable` so callers receive an
+/// explicit HTTP error rather than hanging on an upstream proxy connection
+/// pool. Setting `0` / `off` / `none` / `false` leaves the cap disabled.
+pub static WEBSOCKET_MAX_CONNECTIONS: LazyLock<Option<NonZeroUsize>> = LazyLock::new(|| {
+	websocket_max_connections(env::var("SURREAL_WEBSOCKET_MAX_CONNECTIONS").ok().as_deref())
+});
+
+fn websocket_max_connections(configured: Option<&str>) -> Option<NonZeroUsize> {
+	let raw = configured.map(str::trim).filter(|raw| !raw.is_empty())?;
+	if is_disabled_setting(raw) {
+		return None;
+	}
+	match raw.parse::<u128>() {
+		Ok(0) => None,
+		Ok(n) => NonZeroUsize::new(n.min(usize::MAX as u128) as usize),
+		Err(_) => {
+			warn!("SURREAL_WEBSOCKET_MAX_CONNECTIONS={raw:?} is not a count; leaving unlimited");
+			None
+		}
+	}
+}
 
 /// What is the maximum WebSocket message size (default: 128 MiB)
 pub static WEBSOCKET_MAX_MESSAGE_SIZE: LazyLock<usize> =
 	lazy_env_parse!(bytes, "SURREAL_WEBSOCKET_MAX_MESSAGE_SIZE", usize, 128 << 20);
 
-/// The size of the read buffer for WebSocket connections (default: 128 KiB)
+/// The size of the read buffer for WebSocket connections (default: 16 KiB)
 ///
-/// This controls how much data can be buffered when reading from WebSocket connections.
-/// Larger values can improve performance for high-throughput connections but consume
-/// more memory per connection. The value can be configured via the
+/// This is the most a connection reads from its socket at once. The WebSocket implementation
+/// fills the buffer's free capacity with zeroes before each read, so each read costs time and
+/// cache in proportion to this size, whatever arrives. A request larger than the buffer is read
+/// in several reads. The value can be configured via the
 /// `SURREAL_WEBSOCKET_READ_BUFFER_SIZE` environment variable.
 pub static WEBSOCKET_READ_BUFFER_SIZE: LazyLock<usize> =
-	lazy_env_parse!(bytes, "SURREAL_WEBSOCKET_READ_BUFFER_SIZE", usize, 128 * 1024);
+	lazy_env_parse!(bytes, "SURREAL_WEBSOCKET_READ_BUFFER_SIZE", usize, 16 * 1024);
 
 /// The size of the write buffer for WebSocket connections (default: 128 KiB)
 ///
@@ -529,9 +878,95 @@ pub static ENABLE_TOKIO_CONSOLE: LazyLock<bool> =
 
 #[cfg(test)]
 mod tests {
+	use std::num::{NonZeroU32, NonZeroUsize};
+	use std::time::Duration;
+
 	use super::{
-		GRPC_MAX_MESSAGE_CEILING, GRPC_MIN_MESSAGE_SIZE, HTTP_MAX_RPC_BODY_SIZE, grpc_message_size,
+		GRPC_MAX_MESSAGE_CEILING, GRPC_MIN_MESSAGE_SIZE, HTTP_MAX_RPC_BODY_SIZE,
+		KVEXPORT_DEFAULT_CHUNK_BYTES, KVEXPORT_DEFAULT_DURATION, KVEXPORT_MAX_CHUNK_BYTES,
+		KVEXPORT_MAX_DURATION_CEILING, KVEXPORT_MIN_CHUNK_BYTES, KVEXPORT_MIN_DURATION,
+		KvexportCompression, WEBSOCKET_DEFAULT_MAX_MISSED_PONGS, WEBSOCKET_DEFAULT_PING_FREQUENCY,
+		WEBSOCKET_MAX_DURATION_CEILING, WEBSOCKET_MIN_PING_FREQUENCY, grpc_message_size,
+		kvexport_chunk_bytes, kvexport_compression, kvexport_compression_var,
+		kvexport_max_duration, websocket_idle_timeout, websocket_max_connections,
+		websocket_max_missed_pongs, websocket_ping_frequency,
 	};
+
+	#[test]
+	fn an_export_compression_is_none_or_zstd() {
+		// Unset or empty is zstd, the default
+		assert_eq!(KvexportCompression::default(), KvexportCompression::Zstd);
+		for raw in [None, Some(""), Some("  ")] {
+			assert_eq!(kvexport_compression(raw), Ok(KvexportCompression::Zstd), "{raw:?}");
+		}
+		for raw in ["zstd", "ZSTD", "Zstd", " zstd "] {
+			assert_eq!(kvexport_compression(Some(raw)), Ok(KvexportCompression::Zstd), "{raw:?}");
+		}
+		// `none` opts out, writing format 1
+		for raw in ["none", "NONE", " none\n"] {
+			assert_eq!(kvexport_compression(Some(raw)), Ok(KvexportCompression::None), "{raw:?}");
+		}
+		// A value that names no compression is refused rather than read as either,
+		// so the operator learns of it before an export is written in a format they
+		// did not choose
+		for raw in ["gzip", "zstd1", "zstd:3", "true", "1", "no"] {
+			let err = kvexport_compression(Some(raw)).unwrap_err();
+			assert!(err.contains("SURREAL_KVEXPORT_COMPRESSION"), "{err}");
+			assert!(err.contains("none or zstd"), "{err}");
+		}
+	}
+
+	#[test]
+	fn an_export_compression_is_read_from_the_variable_as_set() {
+		use std::env::VarError;
+		assert_eq!(
+			kvexport_compression_var(Err(VarError::NotPresent)),
+			Ok(KvexportCompression::Zstd)
+		);
+		assert_eq!(kvexport_compression_var(Ok("none".to_owned())), Ok(KvexportCompression::None));
+		assert_eq!(kvexport_compression_var(Ok("zstd".to_owned())), Ok(KvexportCompression::Zstd));
+		assert!(kvexport_compression_var(Ok("gzip".to_owned())).is_err());
+	}
+
+	/// A value that is not UTF-8 is refused, rather than read as unset, which would
+	/// apply the default under a setting the operator meant to name a compression.
+	#[cfg(unix)]
+	#[test]
+	fn an_export_compression_that_is_not_utf8_is_refused() {
+		use std::env::VarError;
+		use std::ffi::OsString;
+		use std::os::unix::ffi::OsStringExt;
+		let raw = OsString::from_vec(b"zstd\xff".to_vec());
+		let err = kvexport_compression_var(Err(VarError::NotUnicode(raw))).unwrap_err();
+		assert!(err.contains("SURREAL_KVEXPORT_COMPRESSION"), "{err}");
+		assert!(err.contains("not UTF-8"), "{err}");
+	}
+
+	#[test]
+	fn an_export_lease_is_held_between_its_bounds() {
+		assert_eq!(kvexport_max_duration(None), KVEXPORT_DEFAULT_DURATION);
+		assert_eq!(kvexport_max_duration(Some("")), KVEXPORT_DEFAULT_DURATION);
+		assert_eq!(kvexport_max_duration(Some("banana")), KVEXPORT_DEFAULT_DURATION);
+		assert_eq!(kvexport_max_duration(Some("0s")), KVEXPORT_DEFAULT_DURATION);
+		assert_eq!(kvexport_max_duration(Some("2h")), Duration::from_secs(2 * 60 * 60));
+		// Below a second is raised to it, so the lease always has whole seconds
+		assert_eq!(kvexport_max_duration(Some("500ms")), KVEXPORT_MIN_DURATION);
+		// A lease past the ceiling would overflow the deadline computed from it
+		for huge in ["500y", "18446744073709551615s"] {
+			assert_eq!(kvexport_max_duration(Some(huge)), KVEXPORT_MAX_DURATION_CEILING, "{huge}");
+		}
+	}
+
+	#[test]
+	fn an_export_chunk_size_is_held_between_its_bounds() {
+		assert_eq!(kvexport_chunk_bytes(None), KVEXPORT_DEFAULT_CHUNK_BYTES);
+		assert_eq!(kvexport_chunk_bytes(Some("banana")), KVEXPORT_DEFAULT_CHUNK_BYTES);
+		assert_eq!(kvexport_chunk_bytes(Some("128mib")), 128 << 20);
+		assert_eq!(kvexport_chunk_bytes(Some("1kib")), KVEXPORT_MIN_CHUNK_BYTES);
+		assert_eq!(kvexport_chunk_bytes(Some("8gib")), KVEXPORT_MAX_CHUNK_BYTES);
+		// A size past `usize` is too large, not unreadable
+		assert_eq!(kvexport_chunk_bytes(Some("18446744073709551616")), KVEXPORT_MAX_CHUNK_BYTES);
+	}
 
 	/// A size this small configures the service to refuse messages it has to be
 	/// able to send -- `GetCapabilities` at the bottom end, an export chunk at
@@ -597,5 +1032,61 @@ mod tests {
 		}
 		// And a size just inside it is left alone.
 		assert_eq!(grpc_message_size(Some("2gib")), 2 << 30);
+	}
+
+	#[test]
+	fn websocket_ping_frequency_is_held_between_its_bounds() {
+		assert_eq!(websocket_ping_frequency(None), WEBSOCKET_DEFAULT_PING_FREQUENCY);
+		assert_eq!(websocket_ping_frequency(Some("")), WEBSOCKET_DEFAULT_PING_FREQUENCY);
+		assert_eq!(websocket_ping_frequency(Some("banana")), WEBSOCKET_DEFAULT_PING_FREQUENCY);
+		assert_eq!(websocket_ping_frequency(Some("0")), WEBSOCKET_DEFAULT_PING_FREQUENCY);
+		assert_eq!(websocket_ping_frequency(Some("0s")), WEBSOCKET_DEFAULT_PING_FREQUENCY);
+		assert_eq!(websocket_ping_frequency(Some("15")), Duration::from_secs(15));
+		assert_eq!(websocket_ping_frequency(Some("250ms")), Duration::from_millis(250));
+		assert_eq!(websocket_ping_frequency(Some("1ms")), WEBSOCKET_MIN_PING_FREQUENCY);
+		assert_eq!(websocket_ping_frequency(Some("500y")), WEBSOCKET_MAX_DURATION_CEILING);
+	}
+
+	#[test]
+	fn websocket_max_missed_pongs_supports_default_disable_and_bounds() {
+		assert_eq!(websocket_max_missed_pongs(None), Some(WEBSOCKET_DEFAULT_MAX_MISSED_PONGS));
+		assert_eq!(websocket_max_missed_pongs(Some("")), Some(WEBSOCKET_DEFAULT_MAX_MISSED_PONGS));
+		assert_eq!(
+			websocket_max_missed_pongs(Some("banana")),
+			Some(WEBSOCKET_DEFAULT_MAX_MISSED_PONGS)
+		);
+		for disabled in ["0", "off", "OFF", "none", "false"] {
+			assert_eq!(websocket_max_missed_pongs(Some(disabled)), None, "{disabled}");
+		}
+		assert_eq!(websocket_max_missed_pongs(Some("5")), NonZeroU32::new(5));
+		assert_eq!(websocket_max_missed_pongs(Some("18446744073709551615")), Some(NonZeroU32::MAX));
+	}
+
+	#[test]
+	fn websocket_idle_timeout_defaults_to_off_and_clamps_ceiling() {
+		assert_eq!(websocket_idle_timeout(None), None);
+		assert_eq!(websocket_idle_timeout(Some("")), None);
+		assert_eq!(websocket_idle_timeout(Some("banana")), None);
+		for disabled in ["0", "0s", "off", "none", "false"] {
+			assert_eq!(websocket_idle_timeout(Some(disabled)), None, "{disabled}");
+		}
+		assert_eq!(websocket_idle_timeout(Some("300")), Some(Duration::from_secs(300)));
+		assert_eq!(websocket_idle_timeout(Some("5m")), Some(Duration::from_secs(300)));
+		assert_eq!(websocket_idle_timeout(Some("500y")), Some(WEBSOCKET_MAX_DURATION_CEILING));
+	}
+
+	#[test]
+	fn websocket_max_connections_defaults_to_unlimited_and_parses_counts() {
+		assert_eq!(websocket_max_connections(None), None);
+		assert_eq!(websocket_max_connections(Some("")), None);
+		assert_eq!(websocket_max_connections(Some("banana")), None);
+		for disabled in ["0", "off", "none", "false"] {
+			assert_eq!(websocket_max_connections(Some(disabled)), None, "{disabled}");
+		}
+		assert_eq!(websocket_max_connections(Some("1024")), NonZeroUsize::new(1024));
+		assert_eq!(
+			websocket_max_connections(Some("340282366920938463463374607431768211455")),
+			Some(NonZeroUsize::MAX)
+		);
 	}
 }
