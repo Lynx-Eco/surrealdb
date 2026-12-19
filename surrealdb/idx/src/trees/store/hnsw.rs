@@ -96,6 +96,32 @@ impl HnswIndexes {
 		drop(removed);
 	}
 
+	/// Check exclusivity and unlink under the same lock that hands out search
+	/// handles. Free potentially large graphs after releasing that lock.
+	pub(super) fn trim(&self, mut excess: u64) -> usize {
+		if excess == 0 {
+			return 0;
+		}
+		let Ok(mut indexes) = self.0.try_write() else {
+			return 0;
+		};
+		let removed: Vec<_> = indexes
+			.extract_if(|_, index| {
+				if excess == 0 {
+					return false;
+				}
+				let Some(index) = Arc::get_mut(index) else {
+					return false;
+				};
+				let bytes = index.idle_graph_bytes();
+				excess = excess.saturating_sub(bytes);
+				bytes > 0
+			})
+			.collect();
+		drop(indexes);
+		removed.len()
+	}
+
 	/// How many HNSW indexes the registry holds.
 	#[cfg(test)]
 	pub(super) async fn len(&self) -> usize {

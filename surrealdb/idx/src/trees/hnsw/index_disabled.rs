@@ -75,6 +75,10 @@ impl HnswGuardStep {
 pub struct HnswIndex(Infallible);
 
 impl HnswIndex {
+	pub(crate) fn idle_graph_bytes(&mut self) -> u64 {
+		match self.0 {}
+	}
+
 	/// Unreachable, as no value of this type exists.
 	pub(crate) fn format_version(&self) -> u16 {
 		match self.0 {}

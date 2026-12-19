@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use dashmap::{DashMap, Entry};
 use parking_lot::RwLock;
@@ -8,6 +8,7 @@ use roaring::RoaringTreemap;
 
 use crate::catalog::{DatabaseId, IndexId, NamespaceId, TableId};
 use crate::docids::DocId;
+use crate::trees::graph::GraphBytes;
 use crate::trees::hnsw::ElementId;
 use crate::trees::knn::Ids64;
 use crate::trees::slab::Slab;
@@ -250,6 +251,9 @@ impl Lifecycle<HnswCacheKey, HnswCacheValue> for HnswCacheLifecycle {
 pub(crate) struct VectorCache(Arc<Inner>);
 
 struct Inner {
+	/// The same per-store lifetime as the vector cache, with an independent total
+	/// that clearing or resizing the cache cannot reset.
+	graph_bytes: OnceLock<GraphBytes>,
 	/// Shared weighted budget for all HNSW ANN cache families.
 	cache: Cache<
 		HnswCacheKey,
@@ -289,6 +293,7 @@ impl VectorCache {
 		let estimated_items = (cache_size / 256).max(1) as usize;
 
 		Self(Arc::new(Inner {
+			graph_bytes: OnceLock::new(),
 			cache: Cache::with(
 				estimated_items,
 				cache_size,
@@ -635,6 +640,15 @@ impl VectorCache {
 	/// The bytes the cache holds now, as its weigher counts them.
 	pub(crate) fn weight(&self) -> u64 {
 		self.0.cache.weight()
+	}
+
+	/// Allocate the shared counter only for a store that actually builds a graph.
+	pub(super) fn graph_counter(&self) -> &GraphBytes {
+		self.0.graph_bytes.get_or_init(GraphBytes::default)
+	}
+
+	pub(in crate::trees) fn graph_bytes(&self) -> u64 {
+		self.0.graph_bytes.get().map_or(0, GraphBytes::total)
 	}
 
 	/// Drops every entry of every index, each from its index's tracked ids as

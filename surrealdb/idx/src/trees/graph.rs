@@ -1,5 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::fmt::Debug;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ahash::HashMap;
 #[cfg(test)]
@@ -21,6 +23,48 @@ pub(super) fn encode_edges<'a>(len: usize, edges: impl Iterator<Item = &'a Eleme
 	buf
 }
 
+/// One allocation's contribution to its store's total. Follow the allocation
+/// through registry eviction until the last reader or batch releases it.
+#[derive(Debug, Default)]
+pub(super) struct GraphBytes {
+	total: Arc<AtomicU64>,
+	held: usize,
+}
+
+impl GraphBytes {
+	pub(super) fn child(&self) -> Self {
+		Self {
+			total: Arc::clone(&self.total),
+			held: 0,
+		}
+	}
+
+	pub(super) fn total(&self) -> u64 {
+		self.total.load(Ordering::Relaxed)
+	}
+
+	pub(super) fn held(&self) -> usize {
+		self.held
+	}
+
+	pub(super) fn set(&mut self, bytes: usize) {
+		// The counter publishes no graph data. For inline sets only a change
+		// in the map's allocation needs an atomic update.
+		if bytes > self.held {
+			self.total.fetch_add((bytes - self.held) as u64, Ordering::Relaxed);
+		} else if bytes < self.held {
+			self.total.fetch_sub((self.held - bytes) as u64, Ordering::Relaxed);
+		}
+		self.held = bytes;
+	}
+}
+
+impl Drop for GraphBytes {
+	fn drop(&mut self) {
+		self.set(0);
+	}
+}
+
 #[derive(Debug)]
 pub(super) struct UndirectedGraph<S>
 where
@@ -28,17 +72,34 @@ where
 {
 	capacity: usize,
 	nodes: HashMap<ElementId, S>,
+	slots: usize,
+	edge_bytes: usize,
+	bytes: GraphBytes,
 }
 
 impl<S> UndirectedGraph<S>
 where
 	S: DynamicSet,
 {
-	pub(super) fn new(capacity: usize) -> Self {
+	pub(super) fn new(capacity: usize, bytes: GraphBytes) -> Self {
 		Self {
 			capacity,
 			nodes: HashMap::default(),
+			slots: 0,
+			edge_bytes: 0,
+			bytes,
 		}
+	}
+
+	fn account(&mut self) {
+		// Removal can lower usable capacity through tombstones, but no operation
+		// here shrinks the allocation. Count spare slots, including inline arrays.
+		self.slots = self.slots.max(self.nodes.capacity());
+		self.bytes.set(self.slots * size_of::<(ElementId, S)>() + self.edge_bytes);
+	}
+
+	pub(super) fn held_bytes(&self) -> usize {
+		self.bytes.held()
 	}
 
 	#[inline]
@@ -83,7 +144,8 @@ where
 
 	pub(super) fn add_empty_node(&mut self, node: ElementId) -> bool {
 		if let Entry::Vacant(e) = self.nodes.entry(node) {
-			e.insert(S::with_capacity(self.capacity));
+			self.edge_bytes += e.insert(S::with_capacity(self.capacity)).heap_bytes();
+			self.account();
 			true
 		} else {
 			false
@@ -114,28 +176,38 @@ where
 				}
 			};
 			if let Some(list) = self.nodes.get_mut(&e) {
+				self.edge_bytes -= list.heap_bytes();
 				for x in &dead {
 					list.remove(x);
 				}
 				list.insert(node);
+				self.edge_bytes += list.heap_bytes();
 			}
 			r.push(e);
 		}
-		self.nodes.insert(node, edges);
+		self.set_node(node, edges);
 		r
 	}
 	#[inline]
 	pub(super) fn set_node(&mut self, node: ElementId, new_edges: S) {
-		self.nodes.insert(node, new_edges);
+		self.edge_bytes += new_edges.heap_bytes();
+		if let Some(old) = self.nodes.insert(node, new_edges) {
+			self.edge_bytes -= old.heap_bytes();
+		}
+		self.account();
 	}
 
 	pub(super) fn remove_node_and_bidirectional_edges(&mut self, node: ElementId) -> Option<S> {
 		if let Some(edges) = self.nodes.remove(&node) {
+			self.edge_bytes -= edges.heap_bytes();
 			for edge in edges.iter() {
 				if let Some(edges_to_node) = self.nodes.get_mut(edge) {
+					self.edge_bytes -= edges_to_node.heap_bytes();
 					edges_to_node.remove(&node);
+					self.edge_bytes += edges_to_node.heap_bytes();
 				}
 			}
+			self.account();
 			Some(edges)
 		} else {
 			None
@@ -143,7 +215,7 @@ where
 	}
 
 	pub(super) fn lecacy_reload(&mut self, val: &[u8]) -> Result<()> {
-		self.nodes.clear();
+		self.clear();
 		if val.is_empty() {
 			return Ok(());
 		}
@@ -156,7 +228,7 @@ where
 			for _ in 0..s_len {
 				s.insert(buf.get_u64() as ElementId);
 			}
-			self.nodes.insert(e, s);
+			self.set_node(e, s);
 		}
 		Ok(())
 	}
@@ -176,7 +248,7 @@ where
 		for _ in 0..s_len {
 			s.insert((&mut buf).get_u64() as ElementId);
 		}
-		self.nodes.insert(node, s);
+		self.set_node(node, s);
 	}
 
 	/// Returns all node IDs currently present in the graph.
@@ -187,6 +259,8 @@ where
 	/// Removes all nodes and edges from the graph.
 	pub(super) fn clear(&mut self) {
 		self.nodes.clear();
+		self.edge_bytes = 0;
+		self.account();
 	}
 
 	/// The number of nodes the graph holds.
@@ -221,12 +295,37 @@ where
 #[cfg(test)]
 mod tests {
 	use crate::trees::dynamicset::{AHashSet, ArraySet, DynamicSet};
-	use crate::trees::graph::UndirectedGraph;
+	use crate::trees::graph::{GraphBytes, UndirectedGraph};
 	use crate::trees::hnsw::ElementId;
+
+	#[test]
+	fn graph_bytes_include_spare_slots_and_hash_set_storage() {
+		let bytes = GraphBytes::default();
+		let mut base = UndirectedGraph::<ArraySet<25>>::new(25, bytes.child());
+		base.add_empty_node(1);
+		let slots = base.nodes().capacity() * size_of::<(ElementId, ArraySet<25>)>();
+		assert_eq!(bytes.total(), slots as u64);
+		base.clear();
+		assert_eq!(bytes.total(), slots as u64, "the empty map keeps its allocation");
+
+		let mut large = UndirectedGraph::<AHashSet>::new(64, bytes.child());
+		large.add_empty_node(2);
+		let both = slots + large.nodes().capacity() * size_of::<(ElementId, AHashSet)>();
+		assert!(bytes.total() >= (both + 64 * size_of::<ElementId>()) as u64);
+		large.load_node(2, &[0, 0]);
+		assert_eq!(bytes.total(), both as u64, "replacing a list releases its storage");
+		large.set_node(2, large.new_edges());
+		large.remove_node_and_bidirectional_edges(2);
+		assert_eq!(bytes.total(), both as u64);
+		drop(large);
+		assert_eq!(bytes.total(), slots as u64);
+		drop(base);
+		assert_eq!(bytes.total(), 0);
+	}
 
 	fn test_undirected_graph<S: DynamicSet>(m_max: usize) {
 		// Graph creation
-		let mut g = UndirectedGraph::<S>::new(m_max);
+		let mut g = UndirectedGraph::<S>::new(m_max, Default::default());
 		assert_eq!(g.capacity, 10);
 
 		// Adding an empty node
@@ -324,7 +423,7 @@ mod tests {
 	/// This can happen when a layer has no stored chunks yet (chunks == 0).
 	#[test]
 	fn test_reload_empty_buffer() {
-		let mut g = UndirectedGraph::<ArraySet<10>>::new(10);
+		let mut g = UndirectedGraph::<ArraySet<10>>::new(10, Default::default());
 
 		// Add some data first
 		g.add_empty_node(1);
@@ -339,7 +438,7 @@ mod tests {
 	/// Test that clear handles graph reset gracefully.
 	#[test]
 	fn test_clear() {
-		let mut g = UndirectedGraph::<ArraySet<10>>::new(10);
+		let mut g = UndirectedGraph::<ArraySet<10>>::new(10, Default::default());
 
 		// Add some data first
 		g.add_empty_node(1);
@@ -354,7 +453,7 @@ mod tests {
 	/// Test per-node serialization round-trip.
 	#[test]
 	fn test_node_to_val_and_load_node() {
-		let mut g = UndirectedGraph::<ArraySet<10>>::new(10);
+		let mut g = UndirectedGraph::<ArraySet<10>>::new(10, Default::default());
 		g.add_empty_node(2);
 		g.add_empty_node(3);
 
@@ -367,7 +466,7 @@ mod tests {
 		let val = g.node_to_val(1).unwrap();
 
 		// Load into a new graph
-		let mut g2 = UndirectedGraph::<ArraySet<10>>::new(10);
+		let mut g2 = UndirectedGraph::<ArraySet<10>>::new(10, Default::default());
 		g2.load_node(1, &val);
 
 		// Check the loaded node has the same edges
