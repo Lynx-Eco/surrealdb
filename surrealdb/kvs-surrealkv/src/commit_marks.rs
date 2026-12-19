@@ -1,9 +1,8 @@
 //! What the interval flusher reads to tell whether anything was committed since its last sync.
 //!
 //! The flusher of a datastore opened with `sync=<interval>` syncs the WAL and the value log once
-//! an interval. A tick that finds nothing committed since the last sync that succeeded skips the
-//! sync: two fsyncs a tick, five ticks a second, on a store at rest. The judgement must never be
-//! "clean" while a commit's record is in the log and not synced, so it rests on these rules:
+//! an interval while dirty. The native task parks on a clean store. To avoid judging the store
+//! clean while a commit's record is in the log and unsynced, the flusher follows these rules:
 //!
 //! - A commit marks itself once its commit call has returned, whatever it returned. By then its
 //!   record is in the log's buffers, if it is anywhere, so a tick that reads the mark syncs it.
@@ -17,7 +16,16 @@
 //!   [`SETTLE_TICKS`] ticks whatever the count says, which covers the pipeline writing it out.
 
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+#[cfg(not(target_family = "wasm"))]
+use parking_lot::Mutex;
+#[cfg(not(target_family = "wasm"))]
+use tokio::sync::Notify;
+#[cfg(not(target_family = "wasm"))]
+use tokio::time::Instant;
 
 /// The ticks after a commit whose caller stopped waiting for it on which the flusher syncs
 /// whatever the count says: 5 s at the 200 ms an iPhone opens its store with.
@@ -26,6 +34,9 @@ pub(crate) const SETTLE_TICKS: u32 = 25;
 /// The commit marks of one datastore, shared by its transactions and its flusher.
 #[derive(Debug, Default)]
 pub(crate) struct CommitMarks {
+	/// Only native stores with an interval flusher need a clock or a wakeup.
+	#[cfg(not(target_family = "wasm"))]
+	clock: OnceLock<FlushClock>,
 	/// Commits whose commit call has ended, or was abandoned by its caller
 	commits: AtomicU64,
 	/// The value of `commits` the last sync that succeeded covers
@@ -36,7 +47,34 @@ pub(crate) struct CommitMarks {
 	syncs: AtomicU64,
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Default)]
+pub(super) struct FlushClock {
+	/// The first mark since the last sync *started*, including marks during its I/O.
+	first: Mutex<Option<Instant>>,
+	pub(super) wake: Notify,
+}
+
 impl CommitMarks {
+	#[cfg(not(target_family = "wasm"))]
+	pub(super) fn clock(&self) -> &FlushClock {
+		self.clock.get_or_init(FlushClock::default)
+	}
+
+	/// Check without spending a settling tick. Retries and the settling tail start a new
+	/// interval after I/O unless a racing commit already started one sooner.
+	#[cfg(not(target_family = "wasm"))]
+	pub(super) fn pending_since(&self) -> Option<Instant> {
+		let mut first = self.clock().first.lock();
+		if self.commits.load(Ordering::Acquire) != self.synced.load(Ordering::Acquire)
+			|| self.settling.load(Ordering::Acquire) > 0
+		{
+			Some(*first.get_or_insert_with(Instant::now))
+		} else {
+			None
+		}
+	}
+
 	/// A mark for a commit about to be handed to the engine. Call [`CommitMark::finish`] once the
 	/// commit call has returned; dropping it unfinished marks the commit as abandoned.
 	pub(crate) fn begin(self: &Arc<Self>) -> CommitMark {
@@ -49,6 +87,13 @@ impl CommitMarks {
 	/// The count a sync that starts now covers, when one is due: some commit marked since the last
 	/// sync that succeeded, or an abandoned commit is settling. `None` when the log is clean.
 	pub(crate) fn sync_due(&self) -> Option<u64> {
+		// Take the timestamp and count together. A later mark must start its own interval.
+		#[cfg(not(target_family = "wasm"))]
+		let _guard = self.clock.get().map(|clock| {
+			let mut first = clock.first.lock();
+			*first = None;
+			first
+		});
 		let seen = self.commits.load(Ordering::Acquire);
 		let settling = self.settling.load(Ordering::Acquire);
 		if settling > 0 {
@@ -62,6 +107,12 @@ impl CommitMarks {
 			return Some(seen);
 		}
 		(seen != self.synced.load(Ordering::Acquire)).then_some(seen)
+	}
+
+	/// Even a failure on the last settling tick must get another timed attempt.
+	#[cfg(not(target_family = "wasm"))]
+	pub(super) fn retry(&self) {
+		self.settling.fetch_max(1, Ordering::AcqRel);
 	}
 
 	/// Records that a sync begun after [`CommitMarks::sync_due`] answered `seen` succeeded.
@@ -99,10 +150,26 @@ impl CommitMark {
 
 impl Drop for CommitMark {
 	fn drop(&mut self) {
-		if !self.finished {
-			self.marks.settling.store(SETTLE_TICKS, Ordering::Release);
+		let count = || {
+			if !self.finished {
+				self.marks.settling.store(SETTLE_TICKS, Ordering::Release);
+			}
+			self.marks.commits.fetch_add(1, Ordering::AcqRel);
+		};
+		#[cfg(not(target_family = "wasm"))]
+		if let Some(clock) = self.marks.clock.get() {
+			let mut first = clock.first.lock();
+			let wake = first.is_none();
+			first.get_or_insert_with(Instant::now);
+			count();
+			drop(first);
+			if wake {
+				// One flusher. A mark between its clean check and await leaves a permit.
+				clock.wake.notify_one();
+			}
+			return;
 		}
-		self.marks.commits.fetch_add(1, Ordering::AcqRel);
+		count();
 	}
 }
 

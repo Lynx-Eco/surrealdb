@@ -15,10 +15,9 @@ use crate::commit_marks::CommitMarks;
 /// Background flusher for periodically syncing the Write-Ahead Log (WAL) to disk.
 ///
 /// A task on the runtime SurrealKV's own background tasks run on syncs SurrealKV's WAL and value
-/// log once an interval, when something was committed since the last sync that succeeded
-/// ([`CommitMarks`]); a tick on a store with nothing committed syncs nothing. The sync itself is
-/// blocking file I/O and runs on the shared blocking pool, as the commit pipeline's own syncs do,
-/// so the task holds a worker of the runtime only to decide.
+/// log once an interval while dirty ([`CommitMarks`]). A clean store waits without a timer.
+/// The sync runs on the shared blocking pool, as the commit pipeline's own syncs do, so the task
+/// holds a worker of the runtime only to decide.
 ///
 /// ## Configuration
 ///
@@ -36,8 +35,7 @@ use crate::commit_marks::CommitMarks;
 ///
 /// A commit is synced by the first tick after its commit call returned, or, for a commit whose
 /// caller stopped waiting for it, within the settling ticks of [`CommitMarks`]. The task holds the
-/// tree weakly: a datastore dropped without `shutdown` is not kept open by it, and the task ends
-/// on its next tick.
+/// tree weakly. Dropping the flusher also wakes the task on a clean store.
 pub(super) struct BackgroundFlusher {
 	/// Shared state for signalling shutdown to the background task
 	stop: Arc<StopSignal>,
@@ -49,13 +47,46 @@ pub(super) struct BackgroundFlusher {
 struct StopSignal {
 	flag: AtomicBool,
 	notify: Notify,
+	marks: Arc<CommitMarks>,
 }
 
 impl StopSignal {
+	fn new(marks: Arc<CommitMarks>) -> Self {
+		// Record timestamps even before the runtime first polls the task.
+		marks.clock();
+		Self {
+			flag: AtomicBool::new(false),
+			notify: Notify::new(),
+			marks,
+		}
+	}
+
 	fn raise(&self) {
 		self.flag.store(true, Ordering::Release);
-		// A permit is kept when the task is not waiting, so its next wait ends at once.
+		// Wake either wait, including a task just about to park.
+		self.marks.clock().wake.notify_one();
 		self.notify.notify_one();
+	}
+
+	async fn next_tick(&self, interval: Duration) -> bool {
+		loop {
+			let wake = self.marks.clock().wake.notified();
+			if self.flag.load(Ordering::Acquire) {
+				return false;
+			}
+			if let Some(first) = self.marks.pending_since() {
+				// Only shutdown interrupts this deadline. Later commits share it.
+				let stop = self.notify.notified();
+				let stopped = match first.checked_add(interval) {
+					Some(deadline) => tokio::time::timeout_at(deadline, stop).await,
+					// Preserve Tokio's handling of intervals outside the clock's range.
+					None => tokio::time::timeout(interval, stop).await,
+				};
+				return stopped.is_err() && !self.flag.load(Ordering::Acquire);
+			}
+			// A stored permit may belong to an already synced mark. Recheck the counters.
+			wake.await;
+		}
 	}
 }
 
@@ -68,21 +99,11 @@ impl BackgroundFlusher {
 		marks: Arc<CommitMarks>,
 		interval: Duration,
 	) -> Self {
-		let stop = Arc::new(StopSignal {
-			flag: AtomicBool::new(false),
-			notify: Notify::new(),
-		});
+		let stop = Arc::new(StopSignal::new(marks));
 		let signal = Arc::clone(&stop);
 		let handle = runtime.spawn(async move {
-			loop {
-				// Wait for the interval, or for the shutdown signal
-				let stopped =
-					tokio::time::timeout(interval, signal.notify.notified()).await.is_ok();
-				if stopped || signal.flag.load(Ordering::Acquire) {
-					break;
-				}
-				// Nothing committed since the last sync that succeeded
-				let Some(seen) = marks.sync_due() else {
+			while signal.next_tick(interval).await {
+				let Some(seen) = signal.marks.sync_due() else {
 					continue;
 				};
 				// The datastore was dropped without a shutdown
@@ -95,8 +116,11 @@ impl BackgroundFlusher {
 				// on the pool's thread.
 				let syncing = Arc::clone(&db);
 				match affinitypool::spawn(move || syncing.flush_wal(true)).await {
-					Ok(()) => marks.synced(seen),
-					Err(err) => error!(target: TARGET, "Failed to flush WAL: {err}"),
+					Ok(()) => signal.marks.synced(seen),
+					Err(err) => {
+						signal.marks.retry();
+						error!(target: TARGET, "Failed to flush WAL: {err}");
+					}
 				}
 				drop(db);
 			}
@@ -120,5 +144,86 @@ impl BackgroundFlusher {
 impl Drop for BackgroundFlusher {
 	fn drop(&mut self) {
 		self.stop.raise();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::pin::pin;
+	use std::task::{Context, Poll, Waker};
+
+	use tokio::time::Instant;
+
+	use super::*;
+	use crate::commit_marks::SETTLE_TICKS;
+
+	const INTERVAL: Duration = Duration::from_secs(3600);
+
+	#[test]
+	fn clean_wait_needs_no_timer_and_shutdown_interrupts_it() {
+		let signal = StopSignal::new(Arc::default());
+		// Leave a stale notification. Poll without a runtime so arming any timer would panic.
+		signal.marks.begin().finish();
+		signal.marks.synced(signal.marks.sync_due().expect("dirty"));
+		let mut wait = pin!(signal.next_tick(INTERVAL));
+		let mut cx = Context::from_waker(Waker::noop());
+		assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+		signal.raise();
+		assert_eq!(wait.poll(&mut cx), Poll::Ready(false));
+	}
+
+	#[tokio::test]
+	async fn a_mark_before_parking_leaves_a_permit_and_shutdown_interrupts_the_deadline() {
+		let signal = StopSignal::new(Arc::default());
+		let marks = &signal.marks;
+		let wake = marks.clock().wake.notified();
+		assert_eq!(marks.pending_since(), None);
+		marks.begin().finish();
+		let mut cx = Context::from_waker(Waker::noop());
+		assert!(pin!(wake).poll(&mut cx).is_ready());
+		let mut wait = pin!(signal.next_tick(INTERVAL));
+		assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+		signal.raise();
+		assert_eq!(wait.poll(&mut cx), Poll::Ready(false));
+	}
+
+	#[test]
+	fn only_the_first_mark_starts_an_interval_even_during_sync() {
+		let signal = StopSignal::new(Arc::default());
+		let marks = &signal.marks;
+		marks.begin().finish();
+		let before_poll = Instant::now();
+		let first = marks.pending_since().expect("first mark");
+		assert!(first <= before_poll);
+		for _ in 0..10 {
+			marks.begin().finish();
+			assert_eq!(marks.pending_since(), Some(first));
+		}
+		let seen = marks.sync_due().expect("dirty");
+		let during = Instant::now();
+		marks.begin().finish();
+		let before_completion = Instant::now();
+		marks.synced(seen);
+		let next = marks.pending_since().expect("racing mark");
+		assert!((during..=before_completion).contains(&next));
+	}
+
+	#[test]
+	fn parking_checks_preserve_every_settling_tick_and_a_failed_last_tick_retries() {
+		let signal = StopSignal::new(Arc::default());
+		let marks = &signal.marks;
+		drop(marks.begin());
+		for tick in 1..=SETTLE_TICKS {
+			assert!(marks.pending_since().is_some());
+			let seen = marks.sync_due().expect("settling");
+			if tick == SETTLE_TICKS {
+				marks.retry();
+			} else {
+				marks.synced(seen);
+			}
+		}
+		assert!(marks.pending_since().is_some());
+		marks.synced(marks.sync_due().expect("retry"));
+		assert_eq!(marks.pending_since(), None);
 	}
 }
