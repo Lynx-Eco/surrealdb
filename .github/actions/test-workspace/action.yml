@@ -5,7 +5,7 @@ inputs:
   toolchain:
     description: 'Rust toolchain (build-nightly enables the pinned parallel frontend)'
     required: false
-    default: stable
+    default: 1.100.1
   save-cache:
     description: 'Whether to save the cargo cache'
     required: false

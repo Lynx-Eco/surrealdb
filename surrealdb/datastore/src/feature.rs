@@ -136,7 +136,7 @@ impl FeatureLevelCell {
 			None => (0, 0),
 		};
 		// The closure always returns `Some`, so the update cannot fail.
-		let _ = self.packed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+		let _ = self.packed.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
 			let kept = (current & Self::IN_USE_MASK) as u32;
 			Some(Self::pack(level, kept.max(in_use)))
 		});
@@ -158,7 +158,7 @@ impl FeatureLevelCell {
 	/// Takes `level` as the store's level and keeps `in_use`.
 	pub fn observe_level(&self, level: Release) {
 		let level = level.to_u32();
-		let _ = self.packed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+		let _ = self.packed.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
 			Some(Self::pack(level, (current & Self::IN_USE_MASK) as u32))
 		});
 	}

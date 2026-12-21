@@ -95,7 +95,7 @@ impl Tiers {
 	/// Claim `bytes` of the local tier, answering whether it had room.
 	fn claim(&self, bytes: u64) -> bool {
 		self.used
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
 				(used + bytes <= self.capacity).then_some(used + bytes)
 			})
 			.is_ok()

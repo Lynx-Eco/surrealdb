@@ -816,7 +816,7 @@ impl FairGovernor {
 		let lowered = self.draw_overflow(lowered);
 		let (want, reserve, limit) = (wide(want), wide(reserve), wide(self.limit));
 		let beside = self.overflowed();
-		let _ = self.granted.fetch_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
+		let _ = self.granted.try_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
 			let base = (granted & SUM).saturating_sub(lowered);
 			added =
 				base.saturating_add(beside).saturating_add(want).saturating_add(reserve) <= limit;
@@ -837,7 +837,7 @@ impl FairGovernor {
 		let lowered = self.draw_overflow(lowered);
 		let limit = wide(self.limit);
 		let beside = self.overflowed();
-		let _ = self.granted.fetch_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
+		let _ = self.granted.try_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
 			let base = (granted & SUM).saturating_sub(lowered);
 			added = want.min(narrow(limit.saturating_sub(base.saturating_add(beside))));
 			Some((base + wide(added)) | (granted & !SUM))
@@ -862,7 +862,7 @@ impl FairGovernor {
 		self.borrow(wide(bytes));
 		let taken = self
 			.granted
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
 				let sum = (granted & SUM).saturating_add(wide(bytes));
 				// A full count of grants in flight sends this one to the lock
 				// rather than carry into the flag.
@@ -896,7 +896,7 @@ impl FairGovernor {
 	/// swap lands after it finds the sum past the limit and is refused.
 	fn open_free(&self, minimum: usize) -> Option<OpenedFree> {
 		self.granted
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
 				if granted & CLOSED != 0 || self.overflowing.load(Ordering::Acquire) {
 					return None;
 				}
@@ -958,7 +958,7 @@ impl FairGovernor {
 	/// Lower the word's sum by `bytes`, to no less than zero, leaving the flag
 	/// and the grants in flight as they are.
 	fn lower_word(&self, bytes: u64) {
-		let _ = self.granted.fetch_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
+		let _ = self.granted.try_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
 			Some((granted & SUM).saturating_sub(bytes) | (granted & !SUM))
 		});
 	}
@@ -972,7 +972,7 @@ impl FairGovernor {
 		// on what is kept beside it.
 		self.overflowing.store(true, Ordering::Release);
 		let mut over = 0u128;
-		let _ = self.granted.fetch_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
+		let _ = self.granted.try_update(Ordering::AcqRel, Ordering::Acquire, |granted| {
 			let sum = u128::from(granted & SUM) + u128::from(wide(bytes));
 			over = sum.saturating_sub(u128::from(SUM));
 			Some(u64::try_from(sum.min(u128::from(SUM))).unwrap_or(SUM) | (granted & !SUM))
@@ -987,7 +987,7 @@ impl FairGovernor {
 	/// wrapping it to read as nothing borrowed; past the bound the count is
 	/// lost for good, and no open trusts it again.
 	fn borrow(&self, bytes: u64) {
-		let _ = self.borrowed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |borrowed| {
+		let _ = self.borrowed.try_update(Ordering::AcqRel, Ordering::Acquire, |borrowed| {
 			if borrowed.checked_add(bytes).is_none() {
 				self.borrowed_lost.store(true, Ordering::Release);
 			}
@@ -1021,7 +1021,7 @@ impl FairGovernor {
 		let to = to.max(lease.minimum);
 		match lease
 			.grant
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |grant| (grant > to).then_some(to))
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |grant| (grant > to).then_some(to))
 		{
 			Ok(grant) => {
 				self.borrowed.fetch_sub(wide(grant - to), Ordering::AcqRel);

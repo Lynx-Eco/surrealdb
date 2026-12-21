@@ -123,7 +123,7 @@ impl<'a> StreamSlot<'a> {
 	/// [`WEBSOCKET_MAX_CONCURRENT_STREAMS`] of them.
 	fn claim(rpc: &'a Websocket) -> Option<Self> {
 		rpc.stream_slots
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
 				(held < *WEBSOCKET_MAX_CONCURRENT_STREAMS).then_some(held + 1)
 			})
 			.ok()

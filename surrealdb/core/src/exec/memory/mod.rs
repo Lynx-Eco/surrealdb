@@ -299,7 +299,7 @@ impl QueryMemory {
 	/// Stop counting `bytes` of the pinned bytes the query holds.
 	fn uncount(&self, bytes: usize) {
 		if bytes > 0 {
-			let _ = self.counted.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+			let _ = self.counted.try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
 				Some(held.saturating_sub(bytes))
 			});
 		}

@@ -996,7 +996,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - name: Check every lockfile satisfies its manifests
         run: ./.github/scripts/check-lockfiles.sh
@@ -1325,7 +1325,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
 
       - parallel:
           - name: Install tools

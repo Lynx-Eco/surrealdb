@@ -2502,7 +2502,7 @@ impl Transaction {
 		if let Some(limit) = self.write_keys_limit.get()
 			&& self
 				.guarded_writes
-				.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+				.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
 					(n < limit.get()).then_some(n + 1)
 				})
 				.is_err()
