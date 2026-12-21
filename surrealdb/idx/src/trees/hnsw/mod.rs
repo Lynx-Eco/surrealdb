@@ -62,8 +62,6 @@ use crate::error::Error;
 #[cfg(feature = "vector-index")]
 use crate::trees::dynamicset::DynamicSet;
 #[cfg(feature = "vector-index")]
-use crate::trees::graph::GraphBytes;
-#[cfg(feature = "vector-index")]
 use crate::trees::hnsw::cache::VectorCache;
 #[cfg(feature = "vector-index")]
 use crate::trees::hnsw::elements::HnswElements;
@@ -145,8 +143,6 @@ where
 	layer0: HnswLayer<L0>,
 	/// Upper layers (1..N), each containing a subset of elements.
 	layers: Vec<HnswLayer<L>>,
-	/// The upper layer and state vectors. Each layer tracks its own node map.
-	layer_bytes: GraphBytes,
 	/// Storage and cache for element vectors.
 	elements: HnswElements,
 	/// Random number generator for level assignment.
@@ -173,15 +169,13 @@ where
 	) -> Result<Self> {
 		let m0 = p.m0 as usize;
 		let binary_codes = matches!(p.quantizer, Quantizer::Binary { .. });
-		let bytes = vector_cache.graph_counter();
 		Ok(Self {
 			state: Default::default(),
 			m: p.m as usize,
 			efc: p.ef_construction as usize,
 			ml: p.ml.to_float(),
-			layer0: HnswLayer::new(ikb.clone(), 0, m0, bytes),
+			layer0: HnswLayer::new(ikb.clone(), 0, m0),
 			layers: Vec::default(),
-			layer_bytes: bytes.child(),
 			elements: HnswElements::new(
 				table_id,
 				ikb.clone(),
@@ -202,23 +196,6 @@ where
 			binary_codes,
 			ikb,
 		})
-	}
-
-	fn new_layer(&self, level: usize) -> HnswLayer<L> {
-		HnswLayer::new(self.ikb.clone(), level, self.m, &self.layer_bytes)
-	}
-
-	fn account_layers(&mut self) {
-		self.layer_bytes.set(
-			self.layers.capacity() * size_of::<HnswLayer<L>>()
-				+ self.state.layers.capacity() * size_of::<LayerState>(),
-		);
-	}
-
-	fn held_bytes(&self) -> usize {
-		self.layer_bytes.held()
-			+ self.layer0.held_bytes()
-			+ self.layers.iter().map(HnswLayer::held_bytes).sum::<usize>()
 	}
 
 	/// Returns `true` if the persisted state has drifted from the in-memory state
@@ -288,10 +265,9 @@ where
 		}
 		// Retrieve missing layers
 		for i in self.layers.len()..st.layers.len() {
-			let mut l = self.new_layer(i + 1);
+			let mut l = HnswLayer::new(self.ikb.clone(), i + 1, self.m);
 			migrated |= l.load(env, &tx, &mut st.layers[i]).await?;
 			self.layers.push(l);
-			self.account_layers();
 		}
 		// Remove non-existing layers
 		while self.layers.len() > st.layers.len() {
@@ -300,7 +276,6 @@ where
 		// Set the enter_point
 		self.elements.set_next_element_id(st.next_element_id);
 		self.state = st;
-		self.account_layers();
 		// If any layer was migrated from Hl to Hn, persist the updated state
 		// so that subsequent loads don't attempt to fetch the now-deleted Hl keys.
 		if migrated {
@@ -325,9 +300,8 @@ where
 
 		// Be sure we have existing (up) layers if required
 		for i in self.layers.len()..q_level {
-			self.layers.push(self.new_layer(i + 1));
+			self.layers.push(HnswLayer::new(self.ikb.clone(), i + 1, self.m));
 			self.state.layers.push(LayerState::default());
-			self.account_layers();
 		}
 
 		// Store the vector
@@ -5938,16 +5912,11 @@ mod tests {
 		let e1 = h.insert_level(&ctx, new_i16_vec(2, 0).clone_vector(), 1).await?;
 		assert_eq!(h.state.enter_point, Some(e1));
 		assert_eq!(h.active_up_layers(), 1);
-		let held = ds.index_stores().cache_bytes().hnsw_graph;
-		assert_eq!(held, h.held_bytes() as u64);
-		assert!(held > (h.layer0.held_bytes() + h.layers[0].held_bytes()) as u64);
 		super::check_hnsw_props(&h, 2).await;
 
 		assert!(h.remove(&ctx, e1).await?);
 		assert_eq!(h.layers.len(), 1, "the empty upper layer stays allocated for its version");
 		assert_eq!(h.active_up_layers(), 0);
-		assert!(h.layers[0].held_bytes() > 0);
-		assert_eq!(ds.index_stores().cache_bytes().hnsw_graph, held);
 		assert_eq!(h.state.enter_point, Some(e0));
 		super::check_hnsw_props(&h, 1).await;
 
