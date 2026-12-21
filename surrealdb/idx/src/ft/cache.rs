@@ -531,7 +531,7 @@ mod tests {
 		assert_eq!(cache.weight(), 0);
 		assert!(cache.document(&scope(5, 9), 3).is_none());
 		let bitmap: RoaringTreemap = [1u64, 2, 3].into_iter().collect();
-		cache.insert_term(&scope(5, 9), "hello", Compacted::Bitmap(bitmap), None);
+		cache.insert_term(&scope(5, 9), "hello", Compacted::Bitmap(Arc::new(bitmap)), None);
 		assert!(cache.term(&scope(5, 9), "hello").is_some(), "the cache fills again");
 		cache.set_capacity(0);
 		assert_eq!(cache.weight(), 0, "a bound of zero evicts everything");
