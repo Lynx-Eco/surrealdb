@@ -135,7 +135,7 @@ async fn run(
 			let left = Arc::clone(&left);
 			tokio::spawn(async move {
 				while left
-					.fetch_update(
+					.try_update(
 						std::sync::atomic::Ordering::Relaxed,
 						std::sync::atomic::Ordering::Relaxed,
 						|n| n.checked_sub(1),

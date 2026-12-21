@@ -2191,7 +2191,7 @@ impl Building {
 		};
 		if budget
 			.left
-			.fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1))
+			.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(1))
 			.is_err()
 		{
 			return Err(anyhow::Error::new(BuildYielded));
