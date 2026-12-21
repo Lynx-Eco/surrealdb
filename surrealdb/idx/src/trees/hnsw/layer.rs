@@ -12,7 +12,7 @@ use crate::key::KVKeyDecode;
 use crate::key::schema::HnswNodeKey;
 use crate::quant::BinaryCode;
 use crate::trees::dynamicset::DynamicSet;
-use crate::trees::graph::{GraphBytes, UndirectedGraph};
+use crate::trees::graph::UndirectedGraph;
 use crate::trees::hnsw::docs::VecDocs;
 use crate::trees::hnsw::filter::HnswTruthyDocumentFilter;
 use crate::trees::hnsw::heuristic::Heuristic;
@@ -130,11 +130,11 @@ impl<S> HnswLayer<S>
 where
 	S: DynamicSet,
 {
-	pub(super) fn new(ikb: IndexKeyBase, level: usize, m_max: usize, bytes: &GraphBytes) -> Self {
+	pub(super) fn new(ikb: IndexKeyBase, level: usize, m_max: usize) -> Self {
 		Self {
 			ikb,
 			level: level as u16,
-			graph: UndirectedGraph::new(m_max + 1, bytes.child()),
+			graph: UndirectedGraph::new(m_max + 1),
 			m_max,
 		}
 	}
@@ -170,10 +170,6 @@ where
 	/// The number of nodes the layer holds.
 	pub(super) fn len(&self) -> usize {
 		self.graph.len()
-	}
-
-	pub(super) fn held_bytes(&self) -> usize {
-		self.graph.held_bytes()
 	}
 
 	/// Whether `node` is a node of this layer.
@@ -1376,61 +1372,6 @@ mod tests {
 		let res = h.check_state(&env).await;
 		env.tx().cancel().await?;
 		res
-	}
-
-	#[tokio::test]
-	async fn hnsw_graph_bytes_follow_loading_readers_and_idle_eviction() -> Result<()> {
-		let ds = TestIndexStore::new().await;
-		let stores = ds.index_stores();
-		let ikb = IndexKeyBase::new(NS, DB, "tb".into(), IX);
-		let seed = seed_graph(&ds, &ikb, 8).await?;
-		assert!(stores.cache_bytes().hnsw_graph > 0, "compaction installed the graph");
-		drop(seed);
-		take_reload_counts();
-		assert_eq!(stores.cache_bytes().hnsw_graph, 0);
-		assert!(stores.peek_index_hnsw(TB, &ikb).await.is_none());
-
-		let env = ds.env(TransactionType::Read).await;
-		let index =
-			stores.get_index_hnsw(&env, TB, &ikb, &params(), DOC_IDS_FORMAT_VERSION).await?;
-		env.tx().cancel().await?;
-		assert_eq!(stores.cache_bytes().hnsw_graph, 0);
-		assert_eq!(take_reload_counts(), ReloadCounts::default(), "sampling stays cold");
-		let before = nearest_to_origin(&ds, &index, 2).await?;
-		let loaded = take_reload_counts();
-		assert!(loaded.nodes >= 8);
-		let held = stores.cache_bytes().hnsw_graph;
-		assert!(held >= 8 * 25 * size_of::<ElementId>() as u64);
-		assert_eq!(stores.derive(1024, 1024, 1024, 1024).cache_bytes().hnsw_graph, 0);
-		stores.clear_caches();
-		stores.resize_caches(4096, 4096, 4096);
-		assert_eq!(stores.cache_bytes().hnsw, 0);
-		assert_eq!(stores.cache_bytes().hnsw_graph, held);
-
-		// A search owns the wrapper. Staged work can keep just the inner graph.
-		assert_eq!(stores.trim_hnsw_graphs(0), 0);
-		let reader = index.resident().read_owned().await;
-		drop(index);
-		assert_eq!(stores.trim_hnsw_graphs(0), 0);
-		assert_eq!(stores.cache_bytes().hnsw_graph, held);
-		drop(reader);
-		assert_eq!(stores.trim_hnsw_graphs(held), 0);
-		assert_eq!(stores.trim_hnsw_graphs(0), 1);
-		assert_eq!(stores.cache_bytes().hnsw_graph, 0);
-		assert!(stores.peek_index_hnsw(TB, &ikb).await.is_none());
-
-		let env = ds.env(TransactionType::Read).await;
-		let index =
-			stores.get_index_hnsw(&env, TB, &ikb, &params(), DOC_IDS_FORMAT_VERSION).await?;
-		env.tx().cancel().await?;
-		assert_eq!(take_reload_counts(), ReloadCounts::default());
-		assert_eq!(nearest_to_origin(&ds, &index, 2).await?, before);
-		assert_eq!(take_reload_counts(), loaded, "the first search reloads the graph");
-		stores.evict_hnsw_indexes().await;
-		assert!(stores.cache_bytes().hnsw_graph > 0, "a full shed can leave a pinned graph");
-		drop(index);
-		assert_eq!(stores.cache_bytes().hnsw_graph, 0);
-		Ok(())
 	}
 
 	/// A staged batch that does not commit leaves the resident graph as it

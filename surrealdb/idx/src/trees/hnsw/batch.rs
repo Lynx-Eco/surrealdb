@@ -604,7 +604,7 @@ impl StagedGraph {
 		}
 		while h.layers.len() < self.state.layers.len() {
 			let level = h.layers.len() + 1;
-			h.layers.push(h.new_layer(level));
+			h.layers.push(HnswLayer::new(h.ikb.clone(), level, h.m));
 		}
 		for (level, node, edges) in self.nodes {
 			if level == 0 {
@@ -624,7 +624,6 @@ impl StagedGraph {
 		}
 		h.elements.set_next_element_id(self.state.next_element_id);
 		h.state = self.state;
-		h.account_layers();
 		true
 	}
 }
