@@ -6,6 +6,10 @@ use crate::trees::hnsw::ElementId;
 
 pub trait DynamicSet: Debug + Send + Sync {
 	fn with_capacity(capacity: usize) -> Self;
+	/// Storage outside the set itself. Fixed arrays are already in the node map.
+	fn heap_bytes(&self) -> usize {
+		0
+	}
 	fn insert(&mut self, v: ElementId) -> bool;
 	fn contains(&self, v: &ElementId) -> bool;
 	fn remove(&mut self, v: &ElementId) -> bool;
@@ -18,6 +22,10 @@ pub trait DynamicSet: Debug + Send + Sync {
 pub struct AHashSet(HashSet<ElementId>);
 
 impl DynamicSet for AHashSet {
+	fn heap_bytes(&self) -> usize {
+		self.0.capacity() * size_of::<ElementId>()
+	}
+
 	#[inline]
 	fn with_capacity(capacity: usize) -> Self {
 		Self(HashSet::with_capacity(capacity))

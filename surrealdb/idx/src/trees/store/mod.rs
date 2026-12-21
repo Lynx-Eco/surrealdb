@@ -29,12 +29,17 @@ use crate::trees::store::segmenter::Segmenters;
 #[derive(Clone)]
 pub struct IndexStores(Arc<Inner>);
 
-/// The bytes the index caches of an [`IndexStores`] hold, as their weighers
-/// count them ([`IndexStores::cache_bytes`]).
+/// The cache weights and resident graph allocations of an [`IndexStores`]
+/// ([`IndexStores::cache_bytes`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct IndexCacheBytes {
 	/// The HNSW vector and document cache (`hnsw_cache_size`).
 	pub hnsw: u64,
+	/// HNSW graph storage outside the vector cache. Counts allocated layer
+	/// and state slots, node map slots (keys and inline sets) and hash-backed
+	/// neighbour sets by usable capacity. Excludes allocator and hash table
+	/// overhead. Pinned graphs still count after eviction until released.
+	pub hnsw_graph: u64,
 	/// The graph resolve cache (`graph_resolve_cache_size`).
 	pub graph_resolve: u64,
 	/// The full-text cache (`fulltext_cache_size`).
@@ -314,14 +319,24 @@ impl IndexStores {
 		self.0.fulltext.set_capacity(fulltext_cache_size);
 	}
 
-	/// The bytes each of the three index caches holds now, as its weigher
-	/// counts them.
+	/// The three cache weights and resident HNSW graph bytes. Sampling needs
+	/// no graph lock and never loads an index.
 	pub fn cache_bytes(&self) -> IndexCacheBytes {
 		IndexCacheBytes {
 			hnsw: self.0.vector_cache.weight(),
+			hnsw_graph: self.0.vector_cache.graph_bytes(),
 			graph_resolve: self.0.adjacency_resolve.weight(),
 			fulltext: self.0.fulltext.weight(),
 		}
+	}
+
+	/// Best effort to bring [`IndexCacheBytes::hnsw_graph`] down to `target_bytes`.
+	/// Returns the number of idle graphs evicted. Skips a busy registry and
+	/// graphs held by searches or writers. The next access reloads the graph
+	/// from storage. This changes neither the vector cache bound nor its weight.
+	pub fn trim_hnsw_graphs(&self, target_bytes: u64) -> usize {
+		let held = self.0.vector_cache.graph_bytes();
+		self.0.hnsw_indexes.trim(held.saturating_sub(target_bytes))
 	}
 
 	/// Drops every HNSW graph loaded in memory, as [`Self::remove_hnsw_index`]

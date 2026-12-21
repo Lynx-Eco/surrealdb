@@ -552,6 +552,19 @@ impl<'a> HnswContext<'a> {
 }
 
 impl HnswIndex {
+	/// The registry already has exclusive ownership of the wrapper. A staged
+	/// batch may still hold the graph directly, or an in-place rollback may
+	/// still own an invalidation handle. Leave both alone.
+	pub(crate) fn idle_graph_bytes(&mut self) -> u64 {
+		if Arc::get_mut(&mut self.invalidations).is_none() {
+			return 0;
+		}
+		let Some(resident) = Arc::get_mut(&mut self.hnsw) else {
+			return 0;
+		};
+		with_hnsw!(&resident.get_mut().graph, h => h.held_bytes() as u64)
+	}
+
 	pub(crate) fn format_version(&self) -> u16 {
 		self.format_version
 	}
