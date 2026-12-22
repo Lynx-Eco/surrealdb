@@ -260,6 +260,19 @@ pub(crate) async fn statement(
 	depth: u32,
 	shadowed: Vec<String>,
 ) -> anyhow::Result<Arc<dyn ExecOperator>> {
+	statement_reading(exec, op, principal, depth, shadowed, Vec::new()).await
+}
+
+/// [`statement`] whose target is among the names `shadowed`, with the class of its value in
+/// `sources`, which the cache keeps it under too.
+async fn statement_reading(
+	exec: &ExecutionContext,
+	op: LogicalOp,
+	principal: Option<Arc<crate::iam::Auth>>,
+	depth: u32,
+	shadowed: Vec<String>,
+	sources: Vec<(String, SourceClass)>,
+) -> anyhow::Result<Arc<dyn ExecOperator>> {
 	statement_in(
 		exec,
 		super::units::CompiledUnits::statements,
@@ -269,7 +282,7 @@ pub(crate) async fn statement(
 		depth,
 		shadowed,
 		true,
-		Vec::new(),
+		sources,
 	)
 	.await
 }
@@ -318,7 +331,7 @@ async fn statement_in(
 			.cloned()
 			.collect()
 	};
-	let named = named_targets(&sources);
+	let named = named_targets(&op, &sources);
 	let import = exec.options().is_some_and(|options| options.import);
 	let compile = || async {
 		Ok(match request_root {
@@ -396,6 +409,10 @@ pub(crate) async fn request_statement(
 	binds_rows: bool,
 ) -> anyhow::Result<Arc<dyn ExecOperator>> {
 	crate::exec::compiles::note_statement_served();
+	let op = match kept_write_reached(exec, op, principal.clone(), binds_rows).await {
+		Ok(plan) => return Ok(plan),
+		Err(op) => *op,
+	};
 	let params = statement_params(&op);
 	let folded: Vec<&str> = crate::exec::planner::UNIT_RUNTIME_PARAMS
 		.iter()
@@ -478,6 +495,42 @@ pub(crate) async fn request_statement(
 	served(exec, units.session_statements(), keyed, None, move || params, compile).await
 }
 
+/// `op`, a top-level statement served when it is reached, planned as [`kept_request_statement`]
+/// plans it where it is a write, or holds nothing but writes ([`holds_only_writes`]), and
+/// [`kept_for_requests`] keeps it: a write after a `LET` or another write of its request is
+/// compiled once, as the same write is alone. Answers `op` back where it is not, or where that
+/// plan fails, for [`request_statement`] to plan with its values, which raises the error.
+///
+/// Only writes are planned so: the plan of a read made without its values may read another access
+/// path, and the reads a request serves late keep the one they have. Nor is a write that computes
+/// a place it assigns ([`places_are_written`]).
+async fn kept_write_reached(
+	exec: &ExecutionContext,
+	op: LogicalOp,
+	principal: Option<Arc<crate::iam::Auth>>,
+	binds_rows: bool,
+) -> Result<Arc<dyn ExecOperator>, Box<LogicalOp>> {
+	if !exec.ctx().compiled_units().is_some_and(|units| units.caches_statements()) {
+		return Err(Box::new(op));
+	}
+	if op.any(|node| matches!(node, LogicalOp::Write(write) if !places_are_written(write))) {
+		return Err(Box::new(op));
+	}
+	let uses = ParamUses::of(&op);
+	if !uses.write {
+		return Err(Box::new(op));
+	}
+	let reads = run_time_reads(&uses, exec.ctx(), &[]);
+	if !kept_for_requests(&op, None, &reads, exec.ctx()) {
+		return Err(Box::new(op));
+	}
+	let kept = KeptOp::new(Arc::new(op));
+	match kept_request_statement(exec, kept.clone(), principal, reads, binds_rows).await {
+		Ok(plan) => Ok(plan),
+		Err(_) => Err(Box::new((**kept.op()).clone())),
+	}
+}
+
 /// `op`, a top-level statement of a request that the request compiles when it
 /// arrives and that [`kept_for_requests`] keeps, planned as the statement of a
 /// request it is and served from the node's cache of request statements
@@ -496,11 +549,13 @@ pub(crate) async fn request_statement(
 /// `reads` are the variables it reads when it runs, in `exec`'s context ([`run_time_reads`]),
 /// with the placeholders [`free_literals`] wrote in place of the statement's literals among them;
 /// the operator answered reads those from the run's context, where [`LiteralBound`] binds them.
+/// `binds_rows` is as [`request_statement`] takes it, and keys the compilation.
 pub(crate) async fn kept_request_statement(
 	exec: &ExecutionContext,
 	kept: KeptOp,
 	principal: Option<Arc<crate::iam::Auth>>,
 	reads: RunTimeReads,
+	binds_rows: bool,
 ) -> anyhow::Result<Arc<dyn ExecOperator>> {
 	let params = kept.params(statement_params);
 	let folded: Vec<&str> = crate::exec::planner::UNIT_RUNTIME_PARAMS
@@ -521,7 +576,7 @@ pub(crate) async fn kept_request_statement(
 			principal,
 			0,
 			bound,
-			false,
+			binds_rows,
 			sources,
 		)
 		.await;
@@ -540,7 +595,7 @@ pub(crate) async fn kept_request_statement(
 			principal,
 			0,
 			bound,
-			false,
+			binds_rows,
 			sources,
 		)
 		.await;
@@ -557,7 +612,7 @@ pub(crate) async fn kept_request_statement(
 		}
 	}
 	let op = Arc::clone(kept.op());
-	let named = named_targets(&sources);
+	let named = named_targets(&op, &sources);
 	let import = exec.options().is_some_and(|options| options.import);
 	let compile = || async {
 		Ok(super::out_of_line(|| {
@@ -570,7 +625,7 @@ pub(crate) async fn kept_request_statement(
 				import,
 				exec.root().perms_suppressed,
 				&shadowed,
-				false,
+				binds_rows,
 				named.clone(),
 			)
 		})
@@ -581,7 +636,7 @@ pub(crate) async fn kept_request_statement(
 		session,
 		import,
 		shadowed: shadowed.clone(),
-		binds_rows: false,
+		binds_rows,
 		sources,
 	};
 	let keyed = key_of(exec, ObjectRef::of(&object), principal.as_deref());
@@ -592,7 +647,17 @@ pub(crate) async fn kept_request_statement(
 /// The table each of `sources` names records of, or is, by the variable's
 /// name: what the bind of a kept write names its table from
 /// ([`crate::exec::planner::Planner::naming_targets`]).
-fn named_targets(sources: &[(String, SourceClass)]) -> Vec<(String, crate::val::TableName)> {
+///
+/// None for a statement that holds its writes in an expression or a block: a link that fails is
+/// tried again inline only for a statement that is the write itself, so a write held in another
+/// statement takes its table's stages when it runs.
+fn named_targets(
+	op: &LogicalOp,
+	sources: &[(String, SourceClass)],
+) -> Vec<(String, crate::val::TableName)> {
+	if may_hold_writes(op) {
+		return Vec::new();
+	}
 	sources
 		.iter()
 		.filter_map(|(name, class)| class.table().map(|table| (name.clone(), table.clone())))
@@ -682,12 +747,14 @@ pub(crate) fn source_only_request_variables(
 /// statements keeps it with the plan it keeps ([`super::compile_cache::KeptOp::uses`]).
 #[derive(Debug, Default)]
 pub(crate) struct ParamUses {
-	/// Whether the statement is a write, alone or under `TIMEOUT`, whose reads
-	/// [`write_run_time_reads`] works out per request.
+	/// Whether the statement is a write, alone or under `TIMEOUT`, or holds nothing but writes
+	/// ([`HeldWrites`]), whose reads [`write_run_time_reads`] works out per request.
 	write: bool,
 	/// Where such a write reads its variables, or `None` where it reads one where no compilation
 	/// serves every value of it ([`WriteWalk::of`]).
 	walk: Option<WriteWalk>,
+	/// The writes of a statement that is no write itself and holds nothing but writes.
+	held: Option<HeldWrites>,
 	/// The names read only as the key of `type::record(<table>, $name)`, or only as the query
 	/// vector of an approximate nearest-neighbour operator, in that order.
 	keys: Vec<String>,
@@ -730,6 +797,13 @@ impl ParamUses {
 			return Self {
 				write: true,
 				walk,
+				..Self::default()
+			};
+		}
+		if let Some(held) = HeldWrites::of(op) {
+			return Self {
+				write: true,
+				held: Some(held),
 				..Self::default()
 			};
 		}
@@ -846,6 +920,7 @@ impl ParamUses {
 		Self {
 			write: false,
 			walk: None,
+			held: None,
 			keys,
 			operands,
 			source,
@@ -860,12 +935,15 @@ pub(crate) fn run_time_reads(
 	ctx: &crate::ctx::FrozenContext,
 	literals: &[(String, crate::val::Value)],
 ) -> RunTimeReads {
+	if let Some(held) = &uses.held {
+		return held.run_time_reads(ctx).unwrap_or_default();
+	}
 	if uses.write {
 		// A write that reads a request variable elsewhere reads none when it runs.
 		return uses
 			.walk
 			.as_ref()
-			.and_then(|walk| write_run_time_reads(walk, ctx))
+			.and_then(|walk| write_run_time_reads(walk, ctx, &std::collections::BTreeSet::new()))
 			.unwrap_or_default();
 	}
 	let literal =
@@ -1077,15 +1155,26 @@ fn filter_equality_param(op: &LogicalOp) -> Option<String> {
 /// ([`super::units::StageSetUnit`]). A write that holds a statement, a graph lookup or a recursion,
 /// an `INSERT`, a write over the rows of a read, and one whose target is written
 /// in the statement's text is compiled with its request.
-fn write_run_time_reads(walk: &WriteWalk, ctx: &crate::ctx::FrozenContext) -> Option<RunTimeReads> {
-	let readable = |name: &str| {
-		!crate::exec::planner::UNIT_RUNTIME_PARAMS.contains(&name) && ctx.is_request_param(name)
-	};
+///
+/// `bound` are the names a statement that holds the write binds around it. A target that is one of
+/// them is read when the write runs whatever the plan, so it has no class to key.
+fn write_run_time_reads(
+	walk: &WriteWalk,
+	ctx: &crate::ctx::FrozenContext,
+	bound: &std::collections::BTreeSet<String>,
+) -> Option<RunTimeReads> {
+	let readable = |name: &str| read_by_a_write(name, ctx);
+	if walk.reads.keys().any(|name| holds_no_literal(name, ctx)) {
+		return None;
+	}
 	let reads_no_variable = |names: &[String]| !names.iter().any(|name| readable(name));
 	let mut sources = Vec::new();
-	let mut keyed: Option<&str> = None;
+	let mut keyed: &[String] = &[];
 	// A target is read once, as a scalar of the write or as the source of the rows it writes.
 	let mut source = |name: &str, scalar: bool, creates: bool, one_table: bool| -> Option<()> {
+		if bound.contains(name) {
+			return Some(());
+		}
 		if !readable(name) || walk.reads.get(name).copied().unwrap_or(0) != usize::from(scalar) {
 			return None;
 		}
@@ -1143,21 +1232,22 @@ fn write_run_time_reads(walk: &WriteWalk, ctx: &crate::ctx::FrozenContext) -> Op
 		WriteTarget::Rows {
 			param,
 		} => source(param, false, false, true)?,
+		// The variables of the key are among those the write reads.
 		WriteTarget::Keyed {
-			param,
+			key,
 		} => {
-			if !readable(param) || ctx.value(param).is_none() {
+			if !key.iter().all(|name| readable(name)) {
 				return None;
 			}
-			keyed = Some(param.as_str());
+			keyed = key;
 		}
 		WriteTarget::Written => {}
 	}
 	let mut names: Vec<String> = walk.reads.keys().filter(|name| readable(name)).cloned().collect();
-	if let Some(param) = keyed
-		&& !names.iter().any(|name| name == param)
-	{
-		names.push(param.to_owned());
+	for name in keyed {
+		if !names.contains(name) {
+			names.push(name.clone());
+		}
 	}
 	for (name, _) in &sources {
 		if !names.contains(name) {
@@ -1170,6 +1260,287 @@ fn write_run_time_reads(walk: &WriteWalk, ctx: &crate::ctx::FrozenContext) -> Op
 		names,
 		sources,
 	})
+}
+
+/// Whether a write reads the variable `name` when it runs, in a request whose variables `ctx`
+/// holds: one the request binds, or one a `LET` before the statement bound to a value with a
+/// literal form. The session's own values and the names the system binds are not among them.
+fn read_by_a_write(name: &str, ctx: &crate::ctx::FrozenContext) -> bool {
+	!crate::exec::planner::UNIT_RUNTIME_PARAMS.contains(&name)
+		&& (ctx.is_request_param(name)
+			|| !surrealdb_cnf::is_refused_local_let_name(name)
+				&& ctx
+					.value(name)
+					.is_some_and(|value| !crate::exec::planner::util::substitution_is_lossy(value)))
+}
+
+/// Whether `name` is bound, by no request, to a value that has no literal form: a closure a `LET`
+/// bound, whose body the plan of a call to it holds. A write that reads one is compiled for it.
+fn holds_no_literal(name: &str, ctx: &crate::ctx::FrozenContext) -> bool {
+	!ctx.is_request_param(name)
+		&& ctx.value(name).is_some_and(crate::exec::planner::util::substitution_is_lossy)
+}
+
+/// Whether `op` is a statement that may hold writes and is none itself: an expression, a block or
+/// a control statement.
+fn may_hold_writes(op: &LogicalOp) -> bool {
+	matches!(
+		op,
+		LogicalOp::Eval(_)
+			| LogicalOp::If(_)
+			| LogicalOp::Sequence(_)
+			| LogicalOp::Foreach(_)
+			| LogicalOp::Return(_)
+			| LogicalOp::Let(_)
+			| LogicalOp::Subquery(_)
+	)
+}
+
+/// Whether `op` is no write itself and every statement it holds is a write one compilation may
+/// serve every value of ([`HeldWrites`]): `(RELATE …)[0]`, `IF $on { UPDATE $id … }`.
+pub(crate) fn holds_only_writes(op: &LogicalOp) -> bool {
+	HeldWrites::of(op).is_some()
+}
+
+/// The writes a statement holds that is no write itself and holds no other statement: an
+/// expression over writes, an `IF`, a `FOR` or a block of them.
+///
+/// Such a statement reads every variable when it runs, as a function's body reads its arguments:
+/// what its conditions and expressions evaluate decides nothing its plan holds, and each write is
+/// one [`write_run_time_reads`] admits. A statement that holds a read, a graph lookup, a closure,
+/// a schema statement or a write under `TIMEOUT` is compiled with its request: a read's access
+/// path is chosen by the values it filters by. So is one whose write computes the place it
+/// assigns ([`places_are_written`]).
+///
+/// No region constraint rejects such a statement: the ones a request can break name a clause of a
+/// read, a filter in a place, or a definition, and it holds none of them.
+#[derive(Debug, Default)]
+struct HeldWrites {
+	/// Where each of the writes reads its variables.
+	writes: Vec<WriteWalk>,
+	/// The names read outside the writes: by conditions, ranges and the expressions around them.
+	reads: std::collections::BTreeSet<String>,
+	/// The names a `LET` or a `FOR` in the statement binds.
+	bound: std::collections::BTreeSet<String>,
+}
+
+impl HeldWrites {
+	fn of(op: &LogicalOp) -> Option<Self> {
+		if !may_hold_writes(op) {
+			return None;
+		}
+		let mut held = Self::default();
+		held.statement(op)?;
+		(!held.writes.is_empty()).then_some(held)
+	}
+
+	fn statement(&mut self, op: &LogicalOp) -> Option<()> {
+		match op {
+			LogicalOp::Write(write) if places_are_written(write) => {
+				let walk = WriteWalk::of(op, write)?;
+				if walk.holds_closure {
+					return None;
+				}
+				self.writes.push(walk);
+			}
+			LogicalOp::Eval(eval) => self.expression(&eval.expr)?,
+			LogicalOp::Subquery(subquery) => self.statement(&subquery.input)?,
+			LogicalOp::Sequence(block) => {
+				for stmt in &block.stmts {
+					self.statement(stmt)?;
+				}
+			}
+			LogicalOp::Return(ret) if ret.fetch.is_empty() => self.statement(&ret.what)?,
+			LogicalOp::Let(set) => {
+				self.statement(&set.value)?;
+				self.bound.insert(set.name.clone());
+			}
+			LogicalOp::Foreach(each) => {
+				self.expression(&each.range)?;
+				self.bound.insert(each.param.as_str().to_owned());
+				self.statement(&each.body)?;
+			}
+			LogicalOp::If(branches) => {
+				for condition in &branches.conditions {
+					self.expression(condition)?;
+				}
+				for arm in &branches.arms {
+					self.statement(arm)?;
+				}
+			}
+			LogicalOp::Source(_)
+			| LogicalOp::Values(_)
+			| LogicalOp::Match(_)
+			| LogicalOp::Write(_)
+			| LogicalOp::Ddl(_)
+			| LogicalOp::UnionAll(_)
+			| LogicalOp::Join(_)
+			| LogicalOp::Filter(_)
+			| LogicalOp::PermissionFilter(_)
+			| LogicalOp::Split(_)
+			| LogicalOp::Aggregate(_)
+			| LogicalOp::Distinct(_)
+			| LogicalOp::Window(_)
+			| LogicalOp::Sort(_)
+			| LogicalOp::Limit(_)
+			| LogicalOp::Project(_)
+			| LogicalOp::Fetch(_)
+			| LogicalOp::Timeout(_)
+			| LogicalOp::VersionScope(_)
+			| LogicalOp::Only(_)
+			| LogicalOp::Explain(_)
+			| LogicalOp::Return(_)
+			| LogicalOp::Throw(_)
+			| LogicalOp::Break(_)
+			| LogicalOp::Continue(_)
+			| LogicalOp::Info(_)
+			| LogicalOp::Sleep(_) => return None,
+		}
+		Some(())
+	}
+
+	fn expression(&mut self, expr: &LogicalExpr) -> Option<()> {
+		match expr {
+			LogicalExpr::Param(param) => {
+				self.reads.insert(param.as_str().to_owned());
+			}
+			LogicalExpr::Subquery(op) => return self.statement(op),
+			LogicalExpr::Closure(_)
+			| LogicalExpr::Lookup {
+				..
+			}
+			| LogicalExpr::Recurse(_)
+			| LogicalExpr::RepeatRecurse(_) => return None,
+			LogicalExpr::Literal(_)
+			| LogicalExpr::Array(_)
+			| LogicalExpr::Set(_)
+			| LogicalExpr::Object(_)
+			| LogicalExpr::RecordId(_)
+			| LogicalExpr::Table(_)
+			| LogicalExpr::Mock(_)
+			| LogicalExpr::Constant(_)
+			| LogicalExpr::Field(_)
+			| LogicalExpr::Doc
+			| LogicalExpr::Current
+			| LogicalExpr::Access {
+				..
+			}
+			| LogicalExpr::Index {
+				..
+			}
+			| LogicalExpr::First(_)
+			| LogicalExpr::Last(_)
+			| LogicalExpr::Each(_)
+			| LogicalExpr::Flatten {
+				..
+			}
+			| LogicalExpr::Filter {
+				..
+			}
+			| LogicalExpr::Method {
+				..
+			}
+			| LogicalExpr::Destructure {
+				..
+			}
+			| LogicalExpr::Optional {
+				..
+			}
+			| LogicalExpr::Broadcast {
+				..
+			}
+			| LogicalExpr::SetField {
+				..
+			}
+			| LogicalExpr::Prefix {
+				..
+			}
+			| LogicalExpr::Postfix {
+				..
+			}
+			| LogicalExpr::Invoke {
+				..
+			}
+			| LogicalExpr::Binary {
+				..
+			}
+			| LogicalExpr::Call(_)
+			| LogicalExpr::If(_)
+			| LogicalExpr::Throw(_)
+			| LogicalExpr::Break
+			| LogicalExpr::Continue => {}
+		}
+		let mut admitted = Some(());
+		expr.for_each_child(&mut |child| {
+			if admitted.is_some() {
+				admitted = self.expression(child);
+			}
+		});
+		admitted
+	}
+
+	/// The variables the statement reads when it runs, with the class of each one a write reads as
+	/// its target; `None` where a write is not one a compilation serves every value of.
+	fn run_time_reads(&self, ctx: &crate::ctx::FrozenContext) -> Option<RunTimeReads> {
+		if self.reads.iter().any(|name| holds_no_literal(name, ctx)) {
+			return None;
+		}
+		let mut names: std::collections::BTreeSet<String> =
+			self.reads.iter().filter(|name| read_by_a_write(name, ctx)).cloned().collect();
+		let mut sources: Vec<(String, SourceClass)> = Vec::new();
+		for walk in &self.writes {
+			let reads = write_run_time_reads(walk, ctx, &self.bound)?;
+			names.extend(reads.names);
+			for source in reads.sources {
+				if !sources.contains(&source) {
+					sources.push(source);
+				}
+			}
+		}
+		Some(RunTimeReads {
+			names: names.into_iter().collect(),
+			sources,
+		})
+	}
+}
+
+/// Whether every place `write` assigns or unsets is written out: it filters by no `[WHERE ..]`,
+/// computes no subscript and has no other part that holds an expression. A place is no scalar of
+/// the write, so no walk of the plan sees what an expression in one reads or holds.
+fn places_are_written(write: &crate::expr::logical::LogicalWrite) -> bool {
+	use crate::expr::logical::LogicalData;
+	let written = |place: &crate::expr::Idiom| {
+		place.0.iter().all(|part| match part {
+			crate::expr::Part::Value(_) => part.as_old_index().is_some(),
+			crate::expr::Part::All
+			| crate::expr::Part::Flatten
+			| crate::expr::Part::Last
+			| crate::expr::Part::First
+			| crate::expr::Part::Field(_)
+			| crate::expr::Part::Optional
+			| crate::expr::Part::Doc => true,
+			crate::expr::Part::Where(_)
+			| crate::expr::Part::Lookup(_)
+			| crate::expr::Part::Start(_)
+			| crate::expr::Part::Method(..)
+			| crate::expr::Part::Destructure(_)
+			| crate::expr::Part::Recurse(..)
+			| crate::expr::Part::RepeatRecurse => false,
+		})
+	};
+	match &write.data {
+		Some(LogicalData::Set(assignments)) => assignments.iter().all(|set| written(&set.place)),
+		Some(LogicalData::Unset(places)) => places.iter().all(written),
+		Some(LogicalData::Values(_)) => false,
+		Some(
+			LogicalData::Patch(_)
+			| LogicalData::Merge(_)
+			| LogicalData::Replace(_)
+			| LogicalData::Content(_)
+			| LogicalData::Single(_),
+		)
+		| None => true,
+	}
 }
 
 /// Where a write reads the variables it names, as its plan alone decides it: the part of
@@ -1185,6 +1556,9 @@ struct WriteWalk {
 	/// The names the timeout of a write under `TIMEOUT` reads, which the write does not read
 	/// when it runs.
 	in_timeout: std::collections::BTreeSet<String>,
+	/// Whether an expression of the write is or holds a closure literal, whose body the walk does
+	/// not enter.
+	holds_closure: bool,
 }
 
 /// How a write reads its target, where a variable may be read when the write runs.
@@ -1205,11 +1579,11 @@ enum WriteTarget {
 	Rows {
 		param: String,
 	},
-	/// A write of `type::record(<constant table>, $param)`, the variable read nowhere else in the
-	/// statement: the call yields a record of its constant table or fails, so the value decides
+	/// A write of `type::record(<constant table>, <key>)`, with the names the key reads: the call
+	/// yields a record of its constant table or fails, so what the key evaluates to decides
 	/// nothing the plan holds.
 	Keyed {
-		param: String,
+		key: Vec<String>,
 	},
 	/// A `CREATE`, `UPSERT`, `UPDATE` or `DELETE` whose target table or record id is written in
 	/// the statement.
@@ -1228,6 +1602,7 @@ impl WriteWalk {
 		};
 		let mut reads: BTreeMap<String, usize> = BTreeMap::new();
 		let mut nested = false;
+		let mut holds_closure = false;
 		let mut count = |expr: &LogicalExpr| {
 			let _ = expr.visit_deep(&mut |node| {
 				match node {
@@ -1240,6 +1615,7 @@ impl WriteWalk {
 					}
 					| LogicalExpr::Recurse(_)
 					| LogicalExpr::RepeatRecurse(_) => nested = true,
+					LogicalExpr::Closure(_) => holds_closure = true,
 					LogicalExpr::Literal(_)
 					| LogicalExpr::Array(_)
 					| LogicalExpr::Set(_)
@@ -1294,7 +1670,6 @@ impl WriteWalk {
 						..
 					}
 					| LogicalExpr::Call(_)
-					| LogicalExpr::Closure(_)
 					| LogicalExpr::If(_)
 					| LogicalExpr::Throw(_)
 					| LogicalExpr::Break
@@ -1307,6 +1682,13 @@ impl WriteWalk {
 			count(scalar);
 			Ok::<(), std::convert::Infallible>(())
 		});
+		// The target of an `UPDATE` or a `DELETE` is a scalar of the rows it writes.
+		if let LogicalWriteSource::Rows(rows) = &write.source {
+			let _ = rows.visit_scalars_deep(&mut |scalar| {
+				count(scalar);
+				Ok::<(), std::convert::Infallible>(())
+			});
+		}
 		if let Some(crate::expr::output::Output::Fields(fields)) = write.statement.output() {
 			match crate::expr::logical::lower_fields(fields.clone()).ok()? {
 				LogicalFields::Value {
@@ -1431,9 +1813,9 @@ impl WriteWalk {
 						param,
 						creates,
 					}
-				} else if let Some(param) = Self::keyed_target(op, target) {
+				} else if let Some(key) = record_key(target) {
 					WriteTarget::Keyed {
-						param,
+						key: names_in(key),
 					}
 				} else if Self::written_target(target, creates) {
 					WriteTarget::Written
@@ -1461,10 +1843,10 @@ impl WriteWalk {
 					{
 						WriteTarget::Written
 					} else if let crate::expr::logical::SourceRef::Dynamic(expr) = source
-						&& let Some(param) = Self::keyed_target(op, expr)
+						&& let Some(key) = record_key(expr)
 					{
 						WriteTarget::Keyed {
-							param,
+							key: names_in(key),
 						}
 					} else {
 						return None;
@@ -1479,27 +1861,8 @@ impl WriteWalk {
 			reads,
 			target,
 			in_timeout: std::collections::BTreeSet::new(),
+			holds_closure,
 		})
-	}
-
-	/// The variable `target`, `type::record(<constant table>, $key)`, reads as its key, where the
-	/// statement `op` reads it nowhere else.
-	fn keyed_target(op: &LogicalOp, target: &LogicalExpr) -> Option<String> {
-		let key = record_key_param(target)?;
-		let mut count = 0usize;
-		op.visit_scalars_deep(&mut |scalar| {
-			let _ = scalar.visit_deep(&mut |node| {
-				if let LogicalExpr::Param(param) = node
-					&& param.as_str() == key
-				{
-					count += 1;
-				}
-				std::ops::ControlFlow::<()>::Continue(())
-			});
-			Ok::<(), std::convert::Infallible>(())
-		})
-		.expect("infallible");
-		(count == 1).then(|| key.to_owned())
 	}
 
 	/// Whether `target` is a written record id (not a range) or, when `creates`, a written table.
@@ -1637,6 +2000,14 @@ fn source_class(value: &crate::val::Value) -> Option<SourceClass> {
 /// The name `expr` reads as the key of a record of a constant table:
 /// `type::record(<table>, $name)`.
 fn record_key_param(expr: &LogicalExpr) -> Option<&str> {
+	let LogicalExpr::Param(key) = record_key(expr)? else {
+		return None;
+	};
+	Some(key.as_str())
+}
+
+/// The key `expr` names a record of a constant table by: `type::record(<table>, <key>)`.
+fn record_key(expr: &LogicalExpr) -> Option<&LogicalExpr> {
 	let LogicalExpr::Call(call) = expr else {
 		return None;
 	};
@@ -1646,11 +2017,11 @@ fn record_key_param(expr: &LogicalExpr) -> Option<&str> {
 	if name != "type::record" {
 		return None;
 	}
-	let [table, LogicalExpr::Param(key)] = call.args.as_slice() else {
+	let [table, key] = call.args.as_slice() else {
 		return None;
 	};
 	match crate::exec::planner::static_value(table) {
-		Some(crate::val::Value::String(_) | crate::val::Value::Table(_)) => Some(key.as_str()),
+		Some(crate::val::Value::String(_) | crate::val::Value::Table(_)) => Some(key),
 		_ => None,
 	}
 }
@@ -2114,6 +2485,36 @@ pub(crate) async fn front_end(
 	served(exec, units.statements(), keyed, None, move || params, compile).await
 }
 
+/// The names a late-bound statement of a block reads when it runs, the names `shadowed` the block
+/// binds around it first, and the class of each target among them. A write reads the variables
+/// the frame holds that way where [`write_run_time_reads`] admits it, as the block that holds it does
+/// when it is kept, so a request that binds other values is served the statement too.
+fn late_write_reads(
+	frame: &ExecutionContext,
+	op: &LogicalOp,
+	shadowed: &[String],
+) -> (Vec<String>, Vec<(String, SourceClass)>) {
+	let mut names = shadowed.to_vec();
+	let LogicalOp::Write(write) = op else {
+		return (names, Vec::new());
+	};
+	if !places_are_written(write) {
+		return (names, Vec::new());
+	}
+	let bound = shadowed.iter().cloned().collect();
+	let Some(reads) =
+		WriteWalk::of(op, write).and_then(|walk| write_run_time_reads(&walk, frame.ctx(), &bound))
+	else {
+		return (names, Vec::new());
+	};
+	for name in reads.names {
+		if !names.contains(&name) {
+			names.push(name);
+		}
+	}
+	(names, reads.sources)
+}
+
 /// Run `spec`, a late-bound statement a block reaches, in `frame`: the
 /// statement planned for the catalog the frame's transaction reads, served
 /// from the compile cache ([`statement`]), for the frame's principal, with
@@ -2127,11 +2528,13 @@ pub(super) async fn run_served(
 ) -> (Vec<crate::val::Value>, crate::expr::FlowResult<()>, bool, bool) {
 	use futures::StreamExt;
 	let principal = Some(Arc::clone(&frame.root().auth));
-	let plan =
-		match statement(frame, op.clone(), principal, spec.depth, spec.shadowed.clone()).await {
-			Ok(plan) => plan,
-			Err(e) => return (Vec::new(), Err(crate::expr::ControlFlow::Err(e)), false, false),
-		};
+	let (shadowed, sources) = late_write_reads(frame, op, &spec.shadowed);
+	let plan = match statement_reading(frame, op.clone(), principal, spec.depth, shadowed, sources)
+		.await
+	{
+		Ok(plan) => plan,
+		Err(e) => return (Vec::new(), Err(crate::expr::ControlFlow::Err(e)), false, false),
+	};
 	let scalar = matches!(plan.output_shape(), crate::exec::OutputShape::Scalar);
 	frame.root().returned_rows.store(false, std::sync::atomic::Ordering::Relaxed);
 	let mut stream = match plan.execute(frame) {
@@ -2305,7 +2708,7 @@ mod tests {
 				.with_params([("k", crate::val::Value::from(key))]);
 			let principal = Some(Arc::clone(&ctx.root().auth));
 			let reads = super::run_time_reads(kept.uses(), ctx.ctx(), &[]);
-			let plan = super::kept_request_statement(&ctx, kept.clone(), principal, reads)
+			let plan = super::kept_request_statement(&ctx, kept.clone(), principal, reads, false)
 				.await
 				.expect("plans");
 			let rows = crate::exec::operators::test_util::collect(&plan, &ctx).await;
@@ -2386,8 +2789,9 @@ mod tests {
 			let op = parse_op("(SELECT VALUE id FROM type::record('doc', $k) WHERE owner = $auth)");
 			let kept = super::KeptOp::new(Arc::new(op));
 			let reads = super::run_time_reads(kept.uses(), ctx.ctx(), &[]);
-			let plan =
-				super::kept_request_statement(&ctx, kept, principal, reads).await.expect("plans");
+			let plan = super::kept_request_statement(&ctx, kept, principal, reads, false)
+				.await
+				.expect("plans");
 			let rows = crate::exec::operators::test_util::collect(&plan, &ctx).await;
 			let expected: Vec<crate::val::Value> = sees
 				.into_iter()

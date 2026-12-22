@@ -6674,7 +6674,8 @@ impl Executor {
 									op,
 									&mut plan_session,
 									inline,
-									false,
+									is_write_statement(op)
+										|| crate::exec::vm::serve::holds_only_writes(op),
 									keep_logged,
 									true,
 									&session_info,
@@ -6721,6 +6722,7 @@ impl Executor {
 									inline,
 									*read_only
 										|| is_write_statement(lowered)
+										|| crate::exec::vm::serve::holds_only_writes(lowered)
 										|| crate::exec::vm::serve::is_constant_ddl(lowered),
 									keep_logged,
 									false,
@@ -6896,7 +6898,9 @@ impl Executor {
 	/// of the request, planned as `planned`. A statement compiled now was
 	/// judged by its compile, and is bound again only to number a rejection
 	/// by its position. A statement served or planned when it is reached is
-	/// bound here when it may hold a rejected construct ([`may_be_rejected`]);
+	/// bound here when it may hold a rejected construct ([`may_be_rejected`]),
+	/// which one that holds nothing but writes does not
+	/// ([`crate::exec::vm::serve::holds_only_writes`]);
 	/// a schema clause that has an effect is refused by the statement that
 	/// defines it when it is reached, so it does not refuse the request.
 	async fn judge(
@@ -6922,7 +6926,7 @@ impl Executor {
 			}
 			| Planned::Reached {
 				..
-			} => match may_be_rejected(op) {
+			} => match may_be_rejected(op) && !crate::exec::vm::serve::holds_only_writes(op) {
 				true => Box::pin(self.rejection_of(txn, op, planning, position)).await.filter(
 					|(_, refusal)| {
 						!matches!(
@@ -7108,6 +7112,7 @@ impl Executor {
 						held.unwrap_or_else(|| kept_op(op, kept, freed.is_none(), memo)),
 						Some(Arc::clone(&opt.auth)),
 						reads,
+						binds_rows,
 					)
 				})
 				.await

@@ -778,3 +778,279 @@ async fn an_id_in_a_kept_write_s_data_is_judged_against_its_target() {
 	];
 	same_on_and_off(setup, &requests).await;
 }
+
+/// How many statements and definitions `run` compiled on this thread, as the request arrived or
+/// while it ran.
+async fn compiled<F: std::future::Future>(run: F) -> (F::Output, usize) {
+	let count = || crate::exec::planner::COMPILES.with(std::cell::Cell::get);
+	let base = count();
+	let out = run.await;
+	(out, count() - base)
+}
+
+/// The variables every form below reads some of, other values for each `key`.
+fn form_vars(key: i64) -> Vec<(&'static str, Value)> {
+	vec![
+		("a", record("ls", 1 + key % 3)),
+		("b", record("pk", 1 + key % 2)),
+		("c", record("ls", 700 + key)),
+		("k", text(&format!("k{key}"))),
+		("n", int(key + 1)),
+	]
+}
+
+/// A write held in a `LET`, an `IF`, a `FOR` or a block, one after a `LET` or another write, and
+/// one whose target's key is computed are compiled by the first request that holds them, and by
+/// none after it, whatever values the later ones bind. What a later request compiles is the value
+/// of its `LET`s and its `RETURN` that hold no write, each an expression of the request alone.
+#[tokio::test]
+async fn a_write_in_or_after_another_statement_is_compiled_once() {
+	let forms = [
+		("RELATE $a->likes->$b", 0),
+		("LET $l = (RELATE $a->likes->$b RETURN AFTER)[0]; RETURN $l.in", 1),
+		("LET $l = (RELATE $a->likes->$b)", 0),
+		("LET $l = RELATE $a->likes->$b", 0),
+		("LET $x = 1; RELATE $a->likes->$b", 1),
+		("LET $x = $b; RELATE $a->likes->$x", 1),
+		("LET $x = $n; UPDATE $a SET n = $x RETURN VALUE [n, $x]", 1),
+		("BEGIN; LET $x = $b; RELATE $a->likes->$x; COMMIT", 1),
+		("BEGIN; UPDATE $a SET n = $n; UPDATE $a SET n += $n; COMMIT", 0),
+		("IF true { RELATE $a->likes->$b }", 0),
+		("IF $n > 0 { UPDATE $a SET n = $n }", 0),
+		("IF $n > 100 { UPDATE $a SET n = $n } ELSE { CREATE $c SET n = $n }", 0),
+		("LET $x = $n; IF $x > 0 { UPDATE $a SET n = $x }", 1),
+		("FOR $i IN [1] { RELATE $a->likes->$b }", 0),
+		("FOR $i IN [$a] { UPDATE $i SET n = $n }", 0),
+		("{ UPDATE $a SET n = $n; UPDATE $a SET n += $n }", 0),
+		("LET $c = (CREATE $c SET n = $n)[0]", 0),
+		("LET $c = (CREATE type::record('ls', $k) SET n = $n)[0]", 0),
+		("LET $c = (CREATE type::record('ls', $k + 'c') SET n = $n, m = $k)[0]", 0),
+		("CREATE type::record('ls', $k + 'd') SET n = $n", 0),
+		("UPSERT type::record('ls', $k) SET m = $k", 0),
+	];
+	let mut compiles = Vec::new();
+	for (sql, values) in forms {
+		let db = TestDb::new(SETUP).await;
+		let mut later = 0;
+		for key in 0..4 {
+			let request = owner(sql, &form_vars(key));
+			let (got, count) = compiled(answers(db.datastore(), &request)).await;
+			assert!(got.iter().all(|answer| !answer.starts_with("error")), "{sql}: {got:?}");
+			if key > 0 {
+				later += count;
+			}
+		}
+		if later != 3 * values {
+			compiles.push((sql, later));
+		}
+	}
+	assert!(compiles.is_empty(), "compiled again for other values: {compiles:#?}");
+}
+
+/// What each request below answers and leaves is what it does where no statement is kept, though
+/// each follows one of the same text whose variables were of another table, class or kind.
+#[tokio::test]
+async fn a_held_write_is_never_served_for_another_class_of_target() {
+	let setup = "
+		DEFINE TABLE t SCHEMAFULL; DEFINE FIELD n ON t TYPE int;
+		DEFINE TABLE u SCHEMAFULL; DEFINE FIELD n ON u TYPE string; DEFINE FIELD at ON u VALUE 'u';
+		DEFINE TABLE e TYPE RELATION; DEFINE INDEX one ON u FIELDS n UNIQUE;
+		CREATE t:1 SET n = 1; CREATE t:2 SET n = 2; CREATE u:1 SET n = 'a'; CREATE u:2 SET n = 'b';
+	";
+	let forms = [
+		"LET $x = (UPDATE $id SET n = $v)[0]; RETURN $x",
+		"LET $x = $id; UPDATE $x SET n = $v",
+		"LET $x = $v; UPDATE $id SET n = $x RETURN n, $x AS x",
+		"BEGIN; LET $x = $id; UPDATE $x SET n = $v; COMMIT",
+		"IF $v != NONE { UPDATE $id SET n = $v } ELSE { DELETE $id }",
+		"FOR $i IN [$id] { UPDATE $i SET n = $v }",
+		"LET $i = $id; FOR $i IN [t:2] { UPDATE $i SET n = 7 }; UPDATE $i SET n = $v",
+		"{ LET $id = t:1; UPDATE $id SET n = 3; UPDATE $id SET n += 1 }",
+		"{ UPDATE $id SET n = $v; UPDATE $id SET n = $v RETURN BEFORE }",
+		"LET $r = (RELATE $id->e->$id SET v = $v RETURN VALUE [in, out, v]); RETURN $r",
+		"LET $x = (UPSERT $id SET n = $v RETURN VALUE n); RETURN $x",
+	];
+	let values = [
+		(record("t", 1), int(5)),
+		(record("u", 1), text("x")),
+		(record("u", 2), text("x")),
+		(record("t", 1), text("no number")),
+		(records("t", &[1, 2]), int(6)),
+		(Value::Array(Array::from(vec![record("t", 1), record("u", 2)])), text("y")),
+		(table("t"), int(8)),
+		(record("u", 1), int(4)),
+		(record("t", 2), Value::None),
+		(Value::None, int(1)),
+		(int(3), int(1)),
+		(record("t", 2), int(9)),
+	];
+	for sql in forms {
+		let mut requests: Vec<Request> = values
+			.iter()
+			.map(|(id, v)| owner(sql, &[("id", id.clone()), ("v", v.clone())]))
+			.collect();
+		requests
+			.push(owner("SELECT n, at, record::tb(id) AS tb FROM t, u ORDER BY tb, n, at", &[]));
+		requests.push(owner("SELECT VALUE [in, out, v] FROM e ORDER BY in, out, v", &[]));
+		same_answers_kept_or_not(setup, &requests).await;
+	}
+}
+
+/// A held write is judged for the caller that runs it, by the permissions and the values of its
+/// own session, though another caller's request of the same text ran before it.
+#[tokio::test]
+async fn a_held_write_is_judged_for_its_own_session() {
+	let setup = "
+		DEFINE ACCESS user ON DATABASE TYPE RECORD;
+		DEFINE TABLE doc SCHEMALESS
+			PERMISSIONS FOR select FULL FOR create, update, delete WHERE owner = $auth;
+		DEFINE FIELD note ON doc PERMISSIONS FOR update WHERE $auth = user:alice;
+		CREATE doc:1 SET owner = user:alice; CREATE doc:2 SET owner = user:bob;
+	";
+	let forms = [
+		"LET $x = (UPDATE $id SET n += 1, note = $note)[0]; RETURN $x",
+		"LET $x = $id; UPDATE $x SET n += 1, note = $note, by = $auth",
+		"IF $auth = user:alice { UPDATE $id SET note = $note } ELSE { UPDATE $id SET n = 100 }",
+		"LET $x = (UPSERT type::record('doc', $key + 0) SET owner = $auth, k = $key)[0]; RETURN $x",
+		"{ UPDATE $id SET by = $auth; UPDATE $id SET n += 1 RETURN VALUE [by, $auth] }",
+		"FOR $i IN [$id] { UPDATE $i SET by = $auth }",
+	];
+	for sql in forms {
+		let mut requests = Vec::new();
+		for key in [1, 2, 3] {
+			let vars = [("id", record("doc", key)), ("key", int(key)), ("note", text("hi"))];
+			requests.extend([alice(sql, &vars), bob(sql, &vars), owner(sql, &vars)]);
+			requests.push(alice(sql, &vars));
+		}
+		requests.push(owner("SELECT * FROM doc ORDER BY id", &[]));
+		same_answers_kept_or_not(setup, &requests).await;
+	}
+}
+
+/// A definition that changes between two requests of one held write, or in the transaction of the
+/// second, changes what the second runs.
+#[tokio::test]
+async fn a_schema_change_between_two_held_writes_changes_what_the_second_runs() {
+	let setup = "DEFINE TABLE t SCHEMALESS; CREATE t:1, t:2;";
+	let vars = |key: i64| [("id", record("t", key)), ("v", int(key))];
+	let forms = [
+		"LET $x = (UPDATE $id SET n = $v)[0]; RETURN $x",
+		"LET $x = $id; UPDATE $x SET n = $v",
+		"IF $v > 0 { UPDATE $id SET n = $v }",
+		"{ UPDATE $id SET m = $v; UPDATE $id SET n = $v }",
+	];
+	for sql in forms {
+		let inside =
+			format!("BEGIN; DEFINE FIELD OVERWRITE n ON t VALUE $value * 100; {sql}; COMMIT");
+		let requests = vec![
+			owner(sql, &vars(1)),
+			owner("DEFINE FIELD n ON t VALUE $value * 10", &[]),
+			owner(sql, &vars(2)),
+			owner("DEFINE EVENT log ON t THEN { CREATE log SET n = $after.n }", &[]),
+			owner(sql, &vars(1)),
+			owner(&inside, &vars(2)),
+			owner(sql, &vars(1)),
+			owner("REMOVE FIELD n ON t; REMOVE EVENT log ON t", &[]),
+			owner(sql, &vars(2)),
+			owner("SELECT * FROM t ORDER BY id", &[]),
+			owner("SELECT VALUE n FROM log ORDER BY n", &[]),
+		];
+		same_answers_kept_or_not(setup, &requests).await;
+	}
+}
+
+/// A closure a `LET` binds is run as the request that calls it bound it, though the plan of a
+/// call holds its body, and a variable a `LET` binds again is read as bound last.
+#[tokio::test]
+async fn a_write_reads_what_the_last_let_of_its_request_bound() {
+	let setup = "CREATE t:1, t:2;";
+	let requests = vec![
+		owner("LET $f = |$v: int| $v + 1; UPDATE t:1 SET n = $f($n)", &[("n", int(1))]),
+		owner("LET $f = |$v: int| $v * 9; UPDATE t:1 SET n = $f($n)", &[("n", int(2))]),
+		owner("LET $f = $n; UPDATE t:1 SET n = $f", &[("n", int(3))]),
+		owner("LET $n = $n + 1; UPDATE t:1 SET n = $n", &[("n", int(3))]),
+		owner("LET $n = $n + 1; UPDATE t:1 SET n = $n", &[("n", int(7))]),
+		owner("UPDATE t:1 SET n = $n; LET $n = 50; UPDATE t:1 SET n = $n", &[("n", int(8))]),
+		owner("UPDATE t:1 SET n = $n; LET $n = 50; UPDATE t:1 SET n = $n", &[("n", int(9))]),
+		owner("LET $value = $n; UPDATE t:1 SET n = $value, m = $value", &[("n", int(4))]),
+		owner("LET $value = $n; UPDATE t:1 SET n = $value, m = $value", &[("n", int(5))]),
+		owner("LET $x = $n; UPDATE t:2 SET n = $x", &[("n", int(5))]),
+		owner("LET $x = $m; UPDATE t:2 SET n = $x", &[]),
+		owner("SELECT * FROM t ORDER BY id", &[]),
+	];
+	same_answers_kept_or_not(setup, &requests).await;
+}
+
+/// A place that filters or subscripts by a variable is written where each request says, and one
+/// whose filter holds a write refuses its request as a whole, whatever statement holds it.
+#[tokio::test]
+async fn a_held_write_computes_the_places_it_assigns_for_its_own_request() {
+	let setup = "CREATE t:1 SET arr = [1, 2, 3], o = {}; CREATE t:2 SET arr = [3, 2, 1], o = {};";
+	let forms = [
+		"UPDATE $id SET arr[$i] = $v",
+		"LET $x = $i; UPDATE $id SET arr[$x] = $v",
+		"LET $x = (UPDATE $id SET arr[$i] = $v)[0]; RETURN $x",
+		"IF $i >= 0 { UPDATE $id SET arr[WHERE $this = $i] = $v }",
+		"LET $x = $i; IF $x >= 0 { UPDATE $id SET arr[$x] += $v }",
+		"FOR $i IN [0, 1] { UPDATE $id SET arr[$i] = $v }",
+		"{ UPDATE $id SET arr[0] = $v; UPDATE $id UNSET arr[$i] }",
+	];
+	for sql in forms {
+		let mut requests: Vec<Request> = [(1, 0), (2, 1), (1, 2), (2, 0), (1, 1)]
+			.into_iter()
+			.zip(10..)
+			.map(|((id, i), v)| {
+				owner(sql, &[("id", record("t", id)), ("i", int(i)), ("v", int(v))])
+			})
+			.collect();
+		requests.push(owner("SELECT * FROM t ORDER BY id", &[]));
+		same_answers_kept_or_not(setup, &requests).await;
+	}
+}
+
+/// A request holding a write where none may stand is refused as a whole, before its first
+/// statement runs, wherever in a held write that one is written.
+#[tokio::test]
+async fn a_rejected_write_inside_a_held_one_refuses_its_whole_request() {
+	const READ: &str = "(SELECT VALUE id FROM t WHERE (CREATE w RETURN NONE) = [])";
+	let forms = [
+		format!("IF true {{ UPDATE $id SET n = {READ} }}"),
+		format!("IF true {{ UPDATE type::record('t', {READ}[0]) SET n = 1 }}"),
+		format!("IF true {{ DELETE type::record('t', {READ}[0]) }}"),
+		format!("IF true {{ CREATE type::record('t', {READ}[0]) }}"),
+		format!("IF true {{ UPDATE $id SET n = array::map([1], |$x: any| {READ}) }}"),
+		format!("IF true {{ UPDATE $id SET n = 1 RETURN array::map([1], |$x: any| {READ}) AS n }}"),
+		format!("LET $x = (UPDATE type::record('t', {READ}[0]) SET n = 1)[0]"),
+		"IF true { UPDATE $id SET arr[WHERE (CREATE w RETURN NONE) = []] = 1 }".to_owned(),
+	];
+	let db = TestDb::new("CREATE t:1 SET arr = [1]; DEFINE TABLE w").await;
+	for sql in forms {
+		let request = owner(&format!("CREATE w SET n = 1; {sql}"), &[("id", record("t", 1))]);
+		for _ in 0..2 {
+			let refused = db
+				.datastore()
+				.execute(&request.sql, &session(request.who), Some(request.vars.clone()))
+				.await
+				.expect_err(&sql);
+			assert!(refused.to_string().contains("a write is not allowed"), "{sql}: {refused}");
+		}
+		let left = answers(db.datastore(), &owner("SELECT * FROM w", &[])).await;
+		assert!(left[0].ends_with("[]"), "{sql} left {left:?}");
+	}
+}
+
+/// Runs `requests` where the node keeps compiled statements and where it keeps none, and asserts
+/// that every answer is the same. Unlike [`same_on_and_off`], none of them need be kept.
+async fn same_answers_kept_or_not(setup: &str, requests: &[Request]) {
+	crate::exec::vm::units::INLINE_STAGES.with(|inline| inline.set(true));
+	let none = ConfigMap::empty()
+		.with_key_value("statement_cache_size", "0")
+		.with_key_value("compiled_unit_cache_size", "0");
+	let (alone, _) = run(setup, requests, none).await;
+	crate::exec::vm::units::INLINE_STAGES.with(|inline| inline.set(false));
+	let (kept, _) = run(setup, requests, ConfigMap::empty()).await;
+	assert_eq!(kept.len(), alone.len(), "{kept:#?}\n{alone:#?}");
+	for (kept, alone) in kept.iter().zip(&alone) {
+		assert_eq!(kept, alone);
+	}
+}
