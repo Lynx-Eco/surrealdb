@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::Utc;
 use common::EngineError;
-use common::time::sleep;
+use common::time::{sleep, timeout};
 use roaring::RoaringTreemap;
 use surrealdb_catalog::node::{Node, NodeRelease, Timestamp};
 use surrealdb_catalog::providers::{
@@ -710,6 +710,10 @@ const CLOSE_AWAITED: u64 = 1 << 59;
 /// in the transaction.
 const WRITERS: u64 = CLOSE_AWAITED - 1;
 
+/// How long [`Transaction::cancel_bounded`] waits for the transaction to end. A cancel does local
+/// work and is done well within it; one that is not waits for a store that does not answer.
+const CANCEL_WAIT: Duration = Duration::from_secs(1);
+
 /// One count of [`Transaction::running_writers`], held from [`Transaction::arm_writer_held`] and
 /// released when dropped ([`Transaction::disarm_writer`]).
 #[must_use = "the arm is released as soon as the guard is dropped"]
@@ -1242,6 +1246,9 @@ pub struct Transaction {
 	/// prints the version again from what it wrote
 	/// ([`Self::reprint_stamped_table`]).
 	stamped_tables: parking_lot::Mutex<HashMap<(NamespaceId, DatabaseId, TableName), Uuid>>,
+	/// The tables whose definitions this transaction has written since it last stamped them
+	/// ([`Self::has_unstamped_definitions`]).
+	unstamped: parking_lot::Mutex<UnstampedDefinitions>,
 	/// The indexes this transaction has written value shapes for
 	/// ([`Self::record_index_shapes`], [`Self::track_index_shapes`]), kept
 	/// until it ends: every rollback to a save point drops what the cache
@@ -1743,6 +1750,17 @@ struct SavePointMarks {
 	written: crate::triggers::WrittenMark,
 	/// The unseen-index registry as it stood when the save point opened.
 	unseen_indexes: Option<crate::unseen_indexes::UnseenIndexes>,
+	/// [`Transaction::unstamped`] as it stood when the save point opened.
+	unstamped: UnstampedDefinitions,
+}
+
+/// The tables whose definitions a transaction has written since it last stamped them with a
+/// catalog version; see [`Transaction::has_unstamped_definitions`].
+#[derive(Clone, Debug, Default)]
+struct UnstampedDefinitions {
+	tables: HashSet<(NamespaceId, DatabaseId, TableName)>,
+	/// Whether a range delete took definitions of tables it did not name. No stamp settles it.
+	wide: bool,
 }
 
 /// Whether a table's shared doc-ID space is safe for a new consumer to adopt.
@@ -3140,6 +3158,7 @@ impl Transaction {
 			catalog_touched: AtomicBool::new(false),
 			object_stamps: AtomicU64::new(0),
 			stamped_tables: Default::default(),
+			unstamped: Default::default(),
 			creations: Default::default(),
 			shaped_indexes: Default::default(),
 			doc_lookups: Default::default(),
@@ -3950,6 +3969,41 @@ impl Transaction {
 			Close::Begun => return self.close_begun().await,
 		}
 		CloseRun::inline(Arc::clone(self), self.cancel_run()).await
+	}
+
+	/// Cancels this transaction, waiting for that no longer than [`CANCEL_WAIT`].
+	///
+	/// For a caller with a bound of its own that has run out or is about to return. A cancel
+	/// that finds a commit or cancel already begun waits for that one to end, which for a store
+	/// that does not answer is never: once the datastore has begun finishing the closes it keeps
+	/// ([`TransactionFactory::finish_parked_closes`]), as it has when a shutdown archives its
+	/// node and releases its task leases, a commit its caller stopped waiting for is kept and
+	/// nothing runs it, so the wait would be for ever, with the shutdown's lock held.
+	///
+	/// Giving up the wait drops nothing part-way: a cancel begun here is handed on like any other
+	/// whose caller stopped waiting ([`CloseRun`]), and one begun elsewhere stays with its holder.
+	/// What a shutdown leaves unfinished is dropped once the storage backend has closed
+	/// ([`TransactionFactory::shutdown`]).
+	///
+	/// [`TransactionFactory::finish_parked_closes`]: crate::factory::TransactionFactory::finish_parked_closes
+	/// [`TransactionFactory::shutdown`]: crate::factory::TransactionFactory::shutdown
+	pub async fn cancel_bounded(self: &Arc<Self>) {
+		match timeout(CANCEL_WAIT, self.cancel()).await {
+			Ok(Ok(())) => {}
+			Ok(Err(err)) => {
+				tracing::debug!(
+					target: "surrealdb::core::kvs::tx",
+					"a transaction could not be cancelled: {err}"
+				);
+			}
+			Err(_) => {
+				tracing::warn!(
+					target: "surrealdb::core::kvs::tx",
+					"a transaction's commit or cancel did not end within {CANCEL_WAIT:?}; \
+					 continuing without waiting for it"
+				);
+			}
+		}
 	}
 
 	/// The cancel of a transaction whose close has begun, boxed to be run by whichever holder has
@@ -5454,6 +5508,7 @@ impl Transaction {
 		let rng = rng.into_key_range();
 		if range_may_hold_definitions(&rng.start) {
 			self.touches_catalog();
+			self.range_leaves_unstamped(&rng.start);
 		}
 		// Whether or not the delete completes, it may have removed layouts the transaction holds.
 		let spans_layouts = self.begin_range_delete(&rng);
@@ -5562,6 +5617,7 @@ impl Transaction {
 		let rng = rng.into_key_range();
 		if range_may_hold_definitions(&rng.start) {
 			self.touches_catalog();
+			self.range_leaves_unstamped(&rng.start);
 		}
 		let spans_layouts = self.begin_range_delete(&rng);
 		let cleared = self.tr.clrr(rng).await;
@@ -5589,6 +5645,7 @@ impl Transaction {
 		let range = key.raw_range()?.into_key_range();
 		if range_may_hold_definitions(&range.start) {
 			self.touches_catalog();
+			self.range_leaves_unstamped(&range.start);
 		}
 		let spans_layouts = self.begin_range_delete(&range);
 		let cleared = self.tr.clrr(range).await;
@@ -6021,6 +6078,8 @@ impl Transaction {
 		if btree.is_empty() {
 			return Ok(TableIndexShapes::default());
 		}
+		// The version read between a definition and its stamp names the indexes as they were.
+		let cache = cache.filter(|_| !self.has_unstamped_definitions());
 		let (Some(cache), Some(version)) = (cache, self.catalog_version(ns, db, tb).await?) else {
 			return self.table_index_shapes_of(ns, db, tb, &btree).await;
 		};
@@ -6514,6 +6573,7 @@ impl Transaction {
 		};
 		self.set_key(&key, &version).await?;
 		self.stamped_tables.lock().insert((ns, db, tb.clone()), version.0);
+		self.unstamped.lock().tables.remove(&(ns, db, tb.clone()));
 		self.cache.insert(
 			cache::tx::Lookup::Cv(ns, db, tb.as_str()),
 			cache::tx::Entry::Any(Arc::new(Some(version.0))),
@@ -8131,6 +8191,41 @@ impl Transaction {
 		Ok(version.0)
 	}
 
+	/// Whether this transaction has written the definition of a table, or of one of its fields,
+	/// events, views or indexes, and has not stamped the table with a catalog version since.
+	///
+	/// A schema statement writes its definitions and then stamps the table, and what it runs in
+	/// between, as the backfill of a materialized reference does, reads the new definitions while
+	/// the table still answers the version that names the old ones. Anything kept for other
+	/// transactions under a version read there would name a state that version never had, and
+	/// would outlive the transaction if it is cancelled. Whoever keeps by catalog version keeps
+	/// nothing while this answers `true`.
+	///
+	/// It is conservative: a write that leaves a field as it was counts, as does one that fails,
+	/// until the table is stamped or a save point opened before the write is rolled back to.
+	pub fn has_unstamped_definitions(&self) -> bool {
+		let unstamped = self.unstamped.lock();
+		unstamped.wide || !unstamped.tables.is_empty()
+	}
+
+	/// Notes a write of a definition of `table`, or of a table that could not be named.
+	fn leaves_unstamped(&self, table: Option<(NamespaceId, DatabaseId, TableName)>) {
+		let mut unstamped = self.unstamped.lock();
+		match table {
+			Some(table) => {
+				unstamped.tables.insert(table);
+			}
+			None => unstamped.wide = true,
+		}
+	}
+
+	/// Notes the removal of the definitions a range starting at `start` may hold.
+	fn range_leaves_unstamped(&self, start: &[u8]) {
+		self.leaves_unstamped(
+			table_scoped_name_end(start).and_then(|end| table_of_scoped_key(start, end)),
+		);
+	}
+
 	/// The change a write of `val` at `key` makes to a catalog definition, or a deletion of `key`
 	/// when `val` is `None`, for [`Self::restamp_defined`] to follow once the write succeeds.
 	///
@@ -8158,8 +8253,14 @@ impl Transaction {
 		val: Option<&[u8]>,
 		prior: Option<Option<&[u8]>>,
 	) -> OutOfLine<impl Future<Output = Result<Option<Defined>>>> {
-		if root_definition_at(key) || table_scoped_definition_at(key) {
+		let scoped = table_scoped_tag(key);
+		if root_definition_at(key) || scoped.is_some_and(|(_, tag)| moves_catalog_epoch(tag)) {
 			self.touches_catalog();
+		}
+		if let Some((end, tag)) = scoped
+			&& (moves_catalog_epoch(tag) || tag == *b"!ix")
+		{
+			self.leaves_unstamped(table_of_scoped_key(key, end));
 		}
 		OutOfLine::new(self.changed_definition_body(key, val, prior))
 	}
@@ -8190,6 +8291,7 @@ impl Transaction {
 			// A table's definition may be rewritten without a new catalog
 			// version, as a live query's registration rewrites it.
 			self.touches_catalog();
+			self.leaves_unstamped(Some(table.clone()));
 			return Ok(Some(Defined::Table(TableChange {
 				table,
 				stamped,
@@ -8557,7 +8659,7 @@ impl Transaction {
 		let qey = cache::tx::Lookup::DbReferenceFields(ns, db);
 		if held && let Some(entry) = self.cache.get(&qey) {
 			let read = entry.try_into_type::<ReferenceFields>()?;
-			if Arc::ptr_eq(&read.state, &state) || *read.state == *state {
+			if Arc::ptr_eq(&read.state, &state) || state.proves_unchanged_since(&read.state) {
 				return Ok(read);
 			}
 		}
@@ -8573,8 +8675,16 @@ impl Transaction {
 			}
 			return Ok(kept);
 		}
+		let seeded = if previous.is_none() {
+			self.epoch_catalog().and_then(|(_, shared)| shared.last_reference_fields(ns, db))
+		} else {
+			None
+		};
+		let previous = previous.or(seeded.as_ref());
+		// Only where every table's version is proven: a table without one reads the same in two
+		// states whatever its fields became between them, so its fields are read again below.
 		if let Some(previous) = previous
-			&& *previous.state == *state
+			&& state.proves_unchanged_since(&previous.state)
 		{
 			let fields = Arc::new(ReferenceFields {
 				state,
@@ -8587,6 +8697,9 @@ impl Transaction {
 				|epoch| crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
 				&fields,
 			);
+			if let Some(epoch) = self.catalog_epoch() {
+				self.triggers.epoch_catalog.keep_last_reference_fields(epoch, ns, db, &fields);
+			}
 			return Ok(fields);
 		}
 		let version_of = |state: &DatabaseCatalogState| -> HashMap<TableName, Uuid> {
@@ -8622,6 +8735,9 @@ impl Transaction {
 			|epoch| crate::cache::epoch::Lookup::ReferenceFields(epoch, ns, db),
 			&fields,
 		);
+		if let Some(epoch) = self.catalog_epoch() {
+			self.triggers.epoch_catalog.keep_last_reference_fields(epoch, ns, db, &fields);
+		}
 		Ok(fields)
 	}
 
@@ -8810,6 +8926,45 @@ impl Transaction {
 		let stored: Arc<[catalog::StoredFieldDefinition]> =
 			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
 		catalog::fields_from_stored(&stored)
+	}
+
+	/// Like [`Self::all_tb_fields_unkept`], compiling only the stored fields
+	/// for which `keep` holds when `tb`'s field list is not already held by
+	/// this transaction or its catalog epoch. When the list is already held,
+	/// it is answered whole.
+	///
+	/// Derived record-id component fields are not synthesized when compiling
+	/// from storage: callers use this for field clauses (`VALUE`, `ASSERT`,
+	/// `DEFAULT`, `COMPUTED`, `REFERENCE`, permissions), none of which a
+	/// derived component carries beyond a bare `id[i]` computed read.
+	pub async fn all_tb_fields_unkept_matching(
+		&self,
+		ns: NamespaceId,
+		db: DatabaseId,
+		tb: &TableName,
+		mut keep: impl FnMut(&catalog::StoredFieldDefinition) -> bool,
+	) -> Result<Arc<[catalog::FieldDefinition]>> {
+		self.catalog_reads.note(crate::catalog_reads::CatalogRead::Table(ns, db, tb));
+		let qey = cache::tx::Lookup::Fds(ns, db, tb.as_str());
+		if let Some(val) = self.cache.get(&qey) {
+			return val.try_into_fds();
+		}
+		if let Some((epoch, shared)) = self.epoch_catalog()
+			&& let Some(held) = shared.get::<Arc<[catalog::FieldDefinition]>>(
+				&crate::cache::epoch::Lookup::Fields(epoch, ns, db, tb),
+			) {
+			return Ok(Arc::clone(&*held));
+		}
+		let range = FieldPrefix {
+			ns,
+			db,
+			tb: Cow::Borrowed(tb),
+		}
+		.range()?;
+		let val = self.tr.getr(range.into_key_range(), None).await?;
+		let stored: Arc<[catalog::StoredFieldDefinition]> =
+			util::deserialize_cache(val.values.iter().map(|x| x.1.as_slice()))?;
+		stored.iter().filter(|f| keep(f)).map(catalog::FieldDefinition::from_stored).collect()
 	}
 
 	/// The events of `tb` as [`TableProvider::all_tb_events`] reads them at
@@ -12473,6 +12628,7 @@ impl Transaction {
 			catalog_touched: AtomicBool::new(self.catalog_touched.load(Ordering::Acquire)),
 			object_stamps: AtomicU64::new(self.catalog_object_stamps()),
 			stamped_tables: Default::default(),
+			unstamped: parking_lot::Mutex::new(self.unstamped.lock().clone()),
 			creations: Default::default(),
 			shaped_indexes: Default::default(),
 			doc_lookups: Default::default(),
@@ -12692,6 +12848,7 @@ impl Transaction {
 			mutations: self.tr.write_mutations(),
 			written: self.tr.written.lock().mark(),
 			unseen_indexes: self.unseen_indexes.get().map(|u| u.lock().clone()),
+			unstamped: self.unstamped.lock().clone(),
 		});
 		Ok(())
 	}
@@ -12794,6 +12951,7 @@ impl Transaction {
 		let provisional = marks.map(|marks| {
 			self.tr.restore_write_mutations(marks.mutations);
 			self.tr.written.lock().restore(marks.written);
+			*self.unstamped.lock() = marks.unstamped;
 			if let Some(registry) = self.unseen_indexes.get() {
 				stale_unseen = Some(std::mem::replace(
 					&mut *registry.lock(),
@@ -14663,6 +14821,8 @@ impl Transaction {
 			None => None,
 		};
 		stored.cache_lives_ts = uuid::Uuid::now_v7();
+		let table = (ns, db, tb.clone());
+		let was_unstamped = self.unstamped.lock().tables.contains(&table);
 		self.set_key(&key, &stored).await?;
 		// The registration changes no catalog state, so a version that named
 		// the table's state before it names it after: it is printed again
@@ -14672,6 +14832,9 @@ impl Transaction {
 			let reprinted = CatalogVersion::stamped(version, stored.as_deref());
 			let _changed = self.reserve_write_slot()?;
 			self.tr.set(version_key.encode_key()?, reprinted.kv_encode_value()?).await?;
+			if !was_unstamped {
+				self.unstamped.lock().tables.remove(&table);
+			}
 		}
 		// Every cached view of this table carries a stale `cache_lives_ts`:
 		// the by-id and by-name definitions, the database's table list, and the
@@ -15921,6 +16084,22 @@ pub struct DatabaseCatalogState {
 	/// Every proven catalog version stamped in the database, by table, in key
 	/// order: those of the tables it defines and of tables since removed.
 	pub versions: Vec<(TableName, Uuid)>,
+}
+
+impl DatabaseCatalogState {
+	/// Whether no table's catalog changed between `before` and this state: the two are equal,
+	/// and every table the database defines has a proven version. Equality alone does not say
+	/// so. A table whose version is not proven is in `tables` and not in `versions`, so the
+	/// states before and after a change to it are equal where neither proves its version.
+	fn proves_unchanged_since(&self, before: &Self) -> bool {
+		if self != before {
+			return false;
+		}
+		// Both lists are in key order, so one pass finds each table's version. A table missed for
+		// a difference in the order would read as unproven, which only costs a read.
+		let mut versions = self.versions.iter();
+		self.tables.iter().all(|table| versions.any(|(versioned, _)| versioned == table))
+	}
 }
 
 /// The `REFERENCE` fields of every table of a database, and the catalog
@@ -18538,22 +18717,45 @@ fn table_scoped_name_end(key: &[u8]) -> Option<usize> {
 	}
 }
 
-/// Whether `key` is a definition under a table that moves the catalog epoch when written: a
+/// Whether a definition stored under a table with `tag` moves the catalog epoch when written: a
 /// field (`!fd`), an event (`!ev`) or the registration of a view reading the table (`!ft`).
 /// Every write of one marks the transaction as having changed the catalog, so what it reads
 /// of the table's fields, events and views afterwards is read from the transaction, never from
 /// the epoch.
-fn table_scoped_definition_at(key: &[u8]) -> bool {
+fn moves_catalog_epoch(tag: [u8; 3]) -> bool {
+	matches!(&tag, b"!fd" | b"!ev" | b"!ft")
+}
+
+/// The offset just past the name of the table `key` is stored under, and the tag after it, or
+/// `None` for a key that is not stored under a table or has no tag.
+fn table_scoped_tag(key: &[u8]) -> Option<(usize, [u8; 3])> {
 	// A key shorter than the shortest definition under a table (`/*{ns}*{db}*` and a one byte
 	// name, its terminator and a tag), or one with no table header, is rejected on fixed bytes
 	// before the name is walked.
 	if key.len() < 17 || key.get(11) != Some(&b'*') {
-		return false;
+		return None;
 	}
-	let Some(at) = table_scoped_name_end(key) else {
-		return false;
-	};
-	matches!(key.get(at..at.saturating_add(3)), Some(b"!fd" | b"!ev" | b"!ft"))
+	let at = table_scoped_name_end(key)?;
+	let tag = key.get(at..at.checked_add(3)?)?.try_into().ok()?;
+	Some((at, tag))
+}
+
+/// The table a table-scoped key names, where `end` is the offset just past its name
+/// ([`table_scoped_name_end`]).
+fn table_of_scoped_key(key: &[u8], end: usize) -> Option<(NamespaceId, DatabaseId, TableName)> {
+	let ns = u32::from_be_bytes(key.get(2..6)?.try_into().ok()?);
+	let db = u32::from_be_bytes(key.get(7..11)?.try_into().ok()?);
+	let mut name = Vec::with_capacity(end.saturating_sub(13));
+	let mut bytes = key.get(12..end.checked_sub(1)?)?.iter();
+	while let Some(&byte) = bytes.next() {
+		// A byte below 2 is written after a one byte escape.
+		name.push(if byte == 0x01 {
+			*bytes.next()?
+		} else {
+			byte
+		});
+	}
+	Some((NamespaceId(ns), DatabaseId(db), TableName::from(std::str::from_utf8(&name).ok()?)))
 }
 
 /// Whether a range starting at `start` may hold definitions under a table: it starts at the
@@ -21332,6 +21534,69 @@ mod close_fence_tests {
 		}
 	}
 
+	/// A store that stops answering while a shutdown releases the node's task leases: the
+	/// commit's bound runs out after the datastore has finished its kept closes, so the commit is
+	/// kept and nothing runs it. The release still answers that it timed out, soon after its
+	/// bound, and the kept commit is dropped once the backend has closed.
+	#[tokio::test]
+	async fn a_lease_release_ends_when_its_commit_stalls_after_the_finishing() {
+		use crate::tasklease::{LeaseHandler, TaskLeaseType, release_node_leases};
+
+		let (tf, sq, gates) = gated_factory().await;
+		let node = uuid::Uuid::from_u128(1);
+		let lease = LeaseHandler::new(
+			sq.clone(),
+			node,
+			tf.clone(),
+			TaskLeaseType::IndexCompaction,
+			Duration::from_secs(60),
+		)
+		.unwrap();
+		assert!(lease.has_lease().await.unwrap());
+		tf.finish_parked_closes().await;
+		gates.commit.hold(0);
+		let released = tokio::time::timeout(
+			Duration::from_secs(20),
+			release_node_leases(&tf, &sq, node, Duration::from_millis(50)),
+		)
+		.await
+		.expect("the release waits for ever for the commit it stopped waiting for")
+		.expect_err("the commit never answered");
+		assert!(
+			matches!(
+				released.downcast_ref::<common::EngineError>(),
+				Some(common::EngineError::QueryTimedout(_))
+			),
+			"{released:#}"
+		);
+		assert_eq!(gates.commit.held.load(Ordering::SeqCst), 1, "the commit reached the store");
+		assert!(tf.triggers().parked_closes.parked.load(Ordering::SeqCst), "the commit is kept");
+		tf.shutdown().await.unwrap();
+		assert!(!tf.triggers().parked_closes.parked.load(Ordering::SeqCst), "and then dropped");
+	}
+
+	/// A bounded cancel of an open transaction cancels it, and one that finds a commit under way
+	/// leaves that commit to run to its end.
+	#[tokio::test]
+	async fn a_bounded_cancel_leaves_a_commit_under_way_to_end() {
+		let (tf, sq, gates) = gated_factory().await;
+		let tx = open(&tf, &sq).await;
+		tx.cancel_bounded().await;
+		assert!(tx.closed());
+
+		let tx = open(&tf, &sq).await;
+		tx.set(key(), b"committed".to_vec()).await.unwrap();
+		gates.commit.hold(0);
+		drop_at(tx.commit(), gates.commit.reached()).await;
+		tokio::time::timeout(Duration::from_secs(20), tx.cancel_bounded())
+			.await
+			.expect("the cancel is not bounded");
+		assert!(!tx.closed(), "the commit is still under way");
+		gates.commit.open();
+		ended(&tx).await;
+		assert_eq!(stored(&tf, &sq).await.as_deref(), Some(&b"committed"[..]));
+	}
+
 	/// A finishing that begins while a caller has taken a kept close out of the queue but not yet
 	/// handed it to a task waits for that caller, and runs the close it hands back: the close is
 	/// never left unfinished between being taken and being counted by its task.
@@ -23161,7 +23426,9 @@ mod table_definition_key_tests {
 
 	use surrealdb_kvs::key::{AnyRange, KVKey, KVSubspace, RawRange};
 
-	use super::{range_may_hold_definitions, table_scoped_definition_at};
+	use super::{
+		moves_catalog_epoch, range_may_hold_definitions, table_of_scoped_key, table_scoped_tag,
+	};
 	use crate::catalog::{DatabaseId, NamespaceId};
 	use crate::key::schema::{
 		DbRoot, EventKey, EventPrefix, FieldKey, FieldPrefix, ForeignTableKey, ForeignTablePrefix,
@@ -23268,7 +23535,9 @@ mod table_definition_key_tests {
 				.unwrap(),
 			];
 			for key in keys {
-				assert!(table_scoped_definition_at(&key), "{tb:?}: {key:?}");
+				let (end, tag) = table_scoped_tag(&key).unwrap();
+				assert!(moves_catalog_epoch(tag), "{tb:?}: {key:?}");
+				assert_eq!(table_of_scoped_key(&key, end), Some((NS, DB, tb.clone())), "{key:?}");
 			}
 		}
 	}
@@ -23319,7 +23588,10 @@ mod table_definition_key_tests {
 				.unwrap(),
 			];
 			for key in &keys {
-				assert!(!table_scoped_definition_at(key), "{tb:?}: {key:?}");
+				assert!(
+					!table_scoped_tag(key).is_some_and(|(_, tag)| moves_catalog_epoch(tag)),
+					"{tb:?}: {key:?}"
+				);
 			}
 			// A range of records, or of the layouts or index definitions, holds none.
 			let records = &keys[0];

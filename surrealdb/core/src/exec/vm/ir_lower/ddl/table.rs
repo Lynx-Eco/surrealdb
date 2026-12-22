@@ -629,8 +629,8 @@ impl Ddl<'_, '_> {
 			db,
 			tb,
 		});
-		self.stamp(ns, db, name)?;
 		self.delete_range("TblRoot", key, expunge);
+		self.stamp(ns, db, name)?;
 		self.unregister_view((ns, db), name, sources, expunge)?;
 		self.store(StoreInstr::ClearCache);
 		self.answer_none()

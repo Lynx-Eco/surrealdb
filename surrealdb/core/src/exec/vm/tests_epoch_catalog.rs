@@ -939,3 +939,458 @@ async fn a_delete_of_an_evaluated_target_keeps_no_other_tables_schema() {
 	);
 	reader.cancel().await.expect("cancelled");
 }
+
+/// Runs `sql` in `txn`, a transaction the test finishes.
+async fn run_in(ds: &Datastore, session: &Session, txn: &Arc<crate::kvs::Transaction>, sql: &str) {
+	let mut request = crate::kvs::QueryRequest::new(sql, session);
+	request.transaction = Some(Arc::clone(txn));
+	for response in ds.run(request).await.expect("the request runs") {
+		response.result.unwrap_or_else(|e| panic!("{sql}: {e}"));
+	}
+}
+
+/// The names a compilation that read `table` takes from the context, as a new transaction
+/// resolves them through the kept units.
+async fn resolved_names(ds: &Datastore, table: &str) -> String {
+	let txn = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let ctx = ds.setup_ctx().expect("ctx").freeze();
+	let names =
+		super::units::ContextDeps::resolve(&txn, &reads_of(&txn, table).await, &ctx, [].into())
+			.await
+			.expect("the names resolve");
+	txn.cancel().await.expect("cancelled");
+	format!("{names:?}")
+}
+
+/// A recording of one read of `table`.
+async fn reads_of(
+	txn: &crate::kvs::Transaction,
+	table: &str,
+) -> crate::kvs::catalog_reads::CatalogReads {
+	let (ns, db) = ids(txn).await;
+	let mut reads = crate::kvs::catalog_reads::CatalogReads::default();
+	reads.tables.insert((ns, db, TableName::from(table)));
+	reads
+}
+
+/// Between a write of a table's field and the stamp that follows it, the table still answers the
+/// version that names the fields as they were. What is resolved there is kept for no other
+/// transaction, so a transaction cancelled there leaves that version's names whole.
+#[tokio::test]
+async fn nothing_is_kept_by_version_between_a_definition_and_its_stamp() {
+	use crate::exec::catalog_deps::CatalogDeps;
+	use crate::exec::vm::units::ContextDeps;
+
+	let db = TestDb::quiescent(
+		"DEFINE TABLE plain SCHEMAFULL; DEFINE FIELD f ON plain VALUE $value + $floor;",
+		false,
+	)
+	.await;
+	let ds = db.datastore();
+	let plain = TableName::from("plain");
+	let writer = ds.transaction(TransactionType::Write).await.expect("a transaction");
+	let reads = reads_of(&writer, "plain").await;
+	let (ns, db_id) = ids(&writer).await;
+	let stamped = writer.catalog_version(ns, db_id, &plain).await.expect("read").expect("stamped");
+	assert!(!writer.has_unstamped_definitions());
+
+	writer.new_save_point().await.expect("a save point");
+	writer
+		.del_key(&crate::key::schema::FieldKey {
+			ns,
+			db: db_id,
+			tb: std::borrow::Cow::Borrowed(&plain),
+			fd: std::borrow::Cow::Borrowed("f"),
+		})
+		.await
+		.expect("deleted");
+	writer.clear_cache();
+	assert_eq!(
+		writer.catalog_version(ns, db_id, &plain).await.expect("read"),
+		Some(stamped),
+		"the table answers the version of the field it no longer has"
+	);
+	assert!(writer.has_unstamped_definitions());
+	assert!(CatalogDeps::resolve(&writer, &reads).await.is_none(), "nothing is kept by version");
+	let ctx = ds.setup_ctx().expect("ctx").freeze();
+	let names = ContextDeps::resolve(&writer, &reads, &ctx, [].into()).await.expect("resolved");
+	assert!(!format!("{names:?}").contains("floor"), "the transaction reads its own fields");
+
+	writer.rollback_to_save_point().await.expect("rolled back");
+	assert!(!writer.has_unstamped_definitions(), "the rollback undid the write");
+	writer.cancel().await.expect("cancelled");
+	let names = resolved_names(ds, "plain").await;
+	assert!(names.contains("\"floor\""), "the committed version names `$floor`: {names}");
+}
+
+/// The definitions a write to a table applies are kept for other transactions under the stamps the
+/// table's definition carries, which a field written before them does not move: what a write loads
+/// there is kept for no other transaction.
+#[tokio::test]
+async fn a_write_keeps_no_definitions_before_their_table_is_stamped() {
+	let db = TestDb::quiescent(
+		"DEFINE TABLE plain SCHEMAFULL; DEFINE FIELD f ON plain TYPE int;",
+		false,
+	)
+	.await;
+	let ds = db.datastore();
+	let plain = TableName::from("plain");
+	let loaded = async |txn: &Arc<crate::kvs::Transaction>| {
+		let mut ctx = ds.setup_ctx().expect("ctx");
+		ctx.set_transaction(Arc::clone(txn));
+		let ctx = ctx.freeze();
+		let parent = crate::doc::NsDbCtx {
+			ns: txn.get_ns_by_name("test", None).await.expect("read").expect("defined"),
+			db: txn.get_db_by_name("test", "test", None).await.expect("read").expect("defined"),
+		};
+		let (ns, db) = (parent.ns.namespace_id, parent.db.database_id);
+		let tb = txn.get_tb(ns, db, &plain, None).await.expect("read").expect("defined");
+		let loaded = crate::doc::NsDbTbMutCtx::load(&ctx, &parent, tb, &plain, None).await;
+		loaded.expect("loaded").fields.len()
+	};
+	let writer = ds.transaction(TransactionType::Write).await.expect("a transaction");
+	let (ns, db_id) = ids(&writer).await;
+	writer
+		.del_key(&crate::key::schema::FieldKey {
+			ns,
+			db: db_id,
+			tb: std::borrow::Cow::Borrowed(&plain),
+			fd: std::borrow::Cow::Borrowed("f"),
+		})
+		.await
+		.expect("deleted");
+	writer.clear_cache();
+	let in_flight = loaded(&writer).await;
+	writer.cancel().await.expect("cancelled");
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	assert_eq!(loaded(&reader).await, in_flight + 1, "a later write applies the committed field");
+	reader.cancel().await.expect("cancelled");
+}
+
+/// Every schema statement stamps each table it changes after its last write of the table's
+/// definitions, so a transaction keeps what it compiles again once the statement is done.
+#[tokio::test]
+async fn a_schema_statement_leaves_no_definition_unstamped() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner().with_rt(true));
+	let writer = ds.transaction(TransactionType::Write).await.expect("a transaction");
+	for sql in [
+		"DEFINE TABLE made SCHEMAFULL",
+		"DEFINE FIELD a ON made TYPE string",
+		"DEFINE FIELD OVERWRITE a ON made TYPE string DEFAULT 'x'",
+		"DEFINE FIELD list ON made TYPE array<array<int>>",
+		"LET $f = 'evaluated'; DEFINE FIELD $f ON made TYPE array<int>",
+		"DEFINE FIELD one ON unseen TYPE array<int>",
+		"ALTER FIELD a ON made TYPE option<string>",
+		"REMOVE FIELD list ON made",
+		"DEFINE EVENT e ON made WHEN $event = 'CREATE' THEN { CREATE log SET at = 2 }",
+		"ALTER EVENT e ON made COMMENT 'e'",
+		"REMOVE EVENT e ON made",
+		"DEFINE INDEX i ON made FIELDS a",
+		"REBUILD INDEX i ON made",
+		"ALTER INDEX i ON made COMMENT 'i'",
+		"REMOVE INDEX i ON made",
+		"DEFINE TABLE seen AS SELECT a FROM made",
+		"CREATE made:1 SET a = 'x', evaluated = []",
+		"DEFINE TABLE OVERWRITE seen AS SELECT a, id AS made FROM made",
+		"REMOVE TABLE seen",
+		"ALTER TABLE made SCHEMALESS",
+		"DEFINE TABLE OVERWRITE made SCHEMALESS",
+		"DEFINE FIELD maker ON made TYPE option<record<person>> REFERENCE",
+		"LIVE SELECT * FROM made",
+		"REMOVE TABLE made",
+	] {
+		run_in(ds, &owner, &writer, sql).await;
+		assert!(!writer.has_unstamped_definitions(), "{sql}");
+	}
+	writer.cancel().await.expect("cancelled");
+}
+
+/// Redefining a field checks whether any `MATERIALIZE INTO` clause fills it through the
+/// database's `REFERENCE` fields rather than compiling every table's fields, so untouched
+/// tables leave no compiled field list behind while destination refusals still fire (both
+/// across committed epochs and within the same uncommitted transaction).
+#[tokio::test]
+async fn define_field_overwrite_compiles_no_other_tables_fields() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let person = TableName::from("person");
+	let plain = TableName::from("plain");
+
+	// Checking destination and table-removal guards within an epoch must not compile or keep
+	// `plain`'s field list (before this change, both walked `all_tb` + `all_tb_fields` and kept
+	// `plain`'s fields under the transaction's epoch).
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	crate::ddl::materialize::refuse_changing_destination(
+		&reader,
+		ns,
+		db_id,
+		&person,
+		&crate::expr::Idiom::field("name".to_owned()),
+	)
+	.await
+	.expect("non-materialized field change allowed");
+	assert!(
+		!reader.holds_fields_for_test(ns, db_id, &plain),
+		"refuse_changing_destination kept no compiled field list of untouched `plain`"
+	);
+	crate::ddl::materialize::refuse_removing_table(&reader, ns, db_id, &person)
+		.await
+		.expect("non-materialized table removal allowed");
+	assert!(
+		!reader.holds_fields_for_test(ns, db_id, &plain),
+		"refuse_removing_table kept no compiled field list of untouched `plain`"
+	);
+	reader.cancel().await.expect("cancelled");
+
+	run(ds, &owner, "DEFINE FIELD OVERWRITE name ON person TYPE string").await;
+
+	// Same-transaction uncommitted MATERIALIZE INTO must still refuse altering the destination
+	// before commit.
+	let same_tx_errs: Vec<String> = ds
+		.execute(
+			"BEGIN TRANSACTION;
+			 DEFINE FIELD tmp_items ON person TYPE option<array<record<refd>>> READONLY;
+			 DEFINE FIELD tmp_ref ON refd TYPE option<record<person>> REFERENCE MATERIALIZE INTO person.tmp_items;
+			 DEFINE FIELD OVERWRITE tmp_items ON person TYPE option<array<record<refd>>>;
+			 COMMIT TRANSACTION;",
+			&owner,
+			None,
+		)
+		.await
+		.expect("request")
+		.into_iter()
+		.filter_map(|r| r.result.err().map(|e| e.to_string()))
+		.collect();
+	assert!(
+		same_tx_errs.iter().any(|e| e.contains("MATERIALIZE INTO")),
+		"same-transaction redefine of uncommitted materialized destination must fail with MATERIALIZE INTO, got: {same_tx_errs:?}"
+	);
+
+	// A committed destination filled by MATERIALIZE INTO is refused on redefine and table removal.
+	run(
+		ds,
+		&owner,
+		"DEFINE FIELD items ON person TYPE option<array<record<refd>>> READONLY;
+		 DEFINE FIELD OVERWRITE target ON refd TYPE record<person> REFERENCE MATERIALIZE INTO person.items;",
+	)
+	.await;
+	let err = ds
+		.execute(
+			"DEFINE FIELD OVERWRITE items ON person TYPE option<array<record<refd>>>",
+			&owner,
+			None,
+		)
+		.await
+		.expect("request")
+		.into_iter()
+		.find_map(|r| r.result.err())
+		.expect("redefining a materialized destination must fail");
+	assert!(err.to_string().contains("MATERIALIZE INTO"), "unexpected error: {err}");
+	let err = ds
+		.execute("REMOVE TABLE person", &owner, None)
+		.await
+		.expect("request")
+		.into_iter()
+		.find_map(|r| r.result.err())
+		.expect("removing a table with a materialized destination must fail");
+	assert!(err.to_string().contains("MATERIALIZE INTO"), "unexpected error: {err}");
+}
+
+/// Across catalog epoch moves, `reference_fields` diffs against the previous epoch's seed by
+/// each table's proven catalog version, reusing unchanged tables' `Arc<[FieldDefinition]>` and
+/// picking up added or removed `REFERENCE` fields; `clear_caches` drops the seed.
+#[tokio::test]
+async fn reference_fields_diffs_against_previous_epoch_seed() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let refd = TableName::from("refd");
+
+	let first = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&first).await;
+	let before = first.reference_fields(ns, db_id, None).await.expect("read");
+	first.cancel().await.expect("cancelled");
+	let before_refd =
+		before.tables.iter().find(|(t, _)| *t == refd).map(|(_, f)| Arc::clone(f)).expect("refd");
+
+	// Moving the epoch by modifying an unrelated table reuses `refd`'s compiled fields.
+	run(ds, &owner, "DEFINE FIELD extra ON plain TYPE option<string>").await;
+	let second = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let after = second.reference_fields(ns, db_id, None).await.expect("read");
+	second.cancel().await.expect("cancelled");
+	let after_refd =
+		after.tables.iter().find(|(t, _)| *t == refd).map(|(_, f)| Arc::clone(f)).expect("refd");
+	assert!(
+		Arc::ptr_eq(&before_refd, &after_refd),
+		"unchanged `refd` reuses its compiled REFERENCE fields across an unrelated epoch move"
+	);
+
+	// Adding a REFERENCE field on `plain` is immediately visible in the next epoch.
+	run(ds, &owner, "DEFINE FIELD owner ON plain TYPE option<record<person>> REFERENCE").await;
+	let third = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let with_plain = third.reference_fields(ns, db_id, None).await.expect("read");
+	third.cancel().await.expect("cancelled");
+	assert!(
+		with_plain.tables.iter().any(|(t, _)| t.as_str() == "plain"),
+		"newly defined REFERENCE field on `plain` is seen"
+	);
+
+	// Clearing caches drops the cross-epoch seed too.
+	ds.clear_caches().await;
+	let fourth = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let fresh = fourth.reference_fields(ns, db_id, None).await.expect("read");
+	fourth.cancel().await.expect("cancelled");
+	let fresh_refd =
+		fresh.tables.iter().find(|(t, _)| *t == refd).map(|(_, f)| Arc::clone(f)).expect("refd");
+	assert!(
+		!Arc::ptr_eq(&after_refd, &fresh_refd),
+		"clear_caches drops the cross-epoch reference seed"
+	);
+}
+
+/// Runs `change` on `refd` and then, in a transaction of its own, writes the table's definition
+/// again with no stamp, as a build that predates catalog versions does: no later transaction
+/// reads a proven version of the table.
+async fn change_unproven(ds: &Datastore, owner: &Session, change: &str, comment: &str) {
+	let refd = TableName::from("refd");
+	run(ds, owner, change).await;
+	let writer = ds.transaction(TransactionType::Write).await.expect("a transaction");
+	let (ns, db_id) = ids(&writer).await;
+	let mut def =
+		(*writer.get_tb(ns, db_id, &refd, None).await.expect("read").expect("defined")).clone();
+	def.comment = Some(comment.to_owned());
+	let key = crate::key::schema::TableKey {
+		ns,
+		db: db_id,
+		tb: std::borrow::Cow::Borrowed(&refd),
+	};
+	writer.set_key(&key, &def.to_stored()).await.expect("written");
+	writer.commit().await.expect("committed");
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let state = reader.database_catalog_state(ns, db_id).await.expect("read");
+	assert!(state.tables.contains(&refd), "`refd` is defined");
+	assert!(!state.versions.iter().any(|(tb, _)| *tb == refd), "`refd` has no proven version");
+	reader.cancel().await.expect("cancelled");
+}
+
+/// A table with no proven catalog version reads the same in the states before and after a change
+/// to its fields, so two equal states do not say its `REFERENCE` fields are the same: they are
+/// read again, whether the earlier answer comes from the last epoch or from the caller, and a
+/// delete follows the field that was added.
+#[tokio::test]
+async fn reference_fields_of_an_unproven_table_are_read_again() {
+	const REFERS: &str =
+		"DEFINE FIELD other ON refd TYPE option<record<person>> REFERENCE ON DELETE CASCADE";
+	for seeded in [true, false] {
+		let db = TestDb::quiescent(WALKED_TABLES, false).await;
+		let (ds, owner) = (db.datastore(), TestDb::owner());
+		change_unproven(ds, &owner, "DEFINE FIELD plain ON refd TYPE option<int>", "one").await;
+		let first = ds.transaction(TransactionType::Read).await.expect("a transaction");
+		let (ns, db_id) = ids(&first).await;
+		let before = first.reference_fields(ns, db_id, None).await.expect("read");
+		first.cancel().await.expect("cancelled");
+
+		change_unproven(ds, &owner, REFERS, "two").await;
+		let second = ds.transaction(TransactionType::Read).await.expect("a transaction");
+		let previous = (!seeded).then_some(&before);
+		let after = second.reference_fields(ns, db_id, previous).await.expect("read");
+		second.cancel().await.expect("cancelled");
+		assert_eq!(*before.state, *after.state, "the two states read the same");
+		let (_, fields) =
+			after.tables.iter().find(|(tb, _)| tb.as_str() == "refd").expect("`refd` refers");
+		let names: Vec<_> = fields.iter().map(|field| field.name.to_raw_string()).collect();
+		assert_eq!(names, ["other", "target"], "seeded: {seeded}");
+	}
+
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	change_unproven(ds, &owner, "DEFINE FIELD plain ON refd TYPE option<int>", "one").await;
+	// Warm enough that the delete is compiled and kept with what it read of the catalog.
+	for _ in 0..3 {
+		run(ds, &owner, "CREATE person:1 SET name = 'ann'; DELETE person:1").await;
+	}
+	change_unproven(ds, &owner, REFERS, "two").await;
+	run(ds, &owner, "CREATE person:1 SET name = 'ann'").await;
+	run(ds, &owner, "CREATE person:2 SET name = 'bob'").await;
+	run(ds, &owner, "CREATE refd:1 SET target = person:2, other = person:1").await;
+	run(ds, &owner, "DELETE person:1").await;
+	let left =
+		ds.execute("SELECT VALUE id FROM refd", &owner, None).await.expect("the request runs");
+	let left = left.into_iter().next().expect("one answer").result.expect("selected");
+	assert_eq!(
+		left,
+		surrealdb_types::Value::Array(Default::default()),
+		"the delete cascades to `refd:1`"
+	);
+}
+
+/// `all_tb_fields_unkept_matching` compiles only fields matching its predicate when uncached,
+/// and `ContextDeps::resolve` tracks field `$` parameters across catalog changes without
+/// keeping compiled field lists.
+#[tokio::test]
+async fn unkept_field_filter_and_context_deps_track_params_without_keeping_fields() {
+	let db = TestDb::quiescent(WALKED_TABLES, false).await;
+	let (ds, owner) = (db.datastore(), TestDb::owner());
+	let plain = TableName::from("plain");
+
+	let mut ctx_a = ds.setup_ctx().expect("ctx");
+	ctx_a.add_value("tag", Arc::new(crate::val::Value::from("alpha")));
+	let ctx_a = ctx_a.freeze();
+	let mut ctx_b = ds.setup_ctx().expect("ctx");
+	ctx_b.add_value("tag", Arc::new(crate::val::Value::from("beta")));
+	let ctx_b = ctx_b.freeze();
+
+	let reader = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let (ns, db_id) = ids(&reader).await;
+	let mut reads = crate::kvs::catalog_reads::CatalogReads::default();
+	reads.tables.insert((ns, db_id, plain.clone()));
+
+	// When uncached, `all_tb_fields_unkept_matching` returns only fields matching the predicate
+	// and keeps nothing in the epoch catalog.
+	let none_matching = reader
+		.all_tb_fields_unkept_matching(ns, db_id, &plain, |f| f.value.is_some())
+		.await
+		.expect("filtered read");
+	assert!(none_matching.is_empty(), "`plain` has no VALUE fields yet");
+	assert!(!reader.holds_fields_for_test(ns, db_id, &plain));
+
+	// Before any field on `plain` mentions `$tag`, `ContextDeps` does not bind `$tag` and keeps
+	// no compiled field list for `plain`.
+	let before = super::units::ContextDeps::resolve(&reader, &reads, &ctx_a, Default::default())
+		.await
+		.expect("resolved before");
+	assert!(before.hold(&ctx_b), "`plain` does not mention `$tag` yet");
+	assert!(!reader.holds_fields_for_test(ns, db_id, &plain));
+	reader.cancel().await.expect("cancelled");
+
+	// Adding a field referencing `$tag` stamps a new table catalog version; both the filtered
+	// read and `ContextDeps::resolve` (cold miss and warm CompiledUnits hit) pick up `$tag`
+	// without keeping `plain`'s compiled fields.
+	run(ds, &owner, "DEFINE FIELD tag ON plain TYPE option<string> VALUE $tag").await;
+	let second = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let only_value = second
+		.all_tb_fields_unkept_matching(ns, db_id, &plain, |f| f.value.is_some())
+		.await
+		.expect("filtered read after");
+	assert_eq!(only_value.len(), 1, "only the VALUE field is compiled");
+	assert_eq!(only_value[0].name.to_raw_string(), "tag");
+	assert!(!second.holds_fields_for_test(ns, db_id, &plain));
+
+	let after = super::units::ContextDeps::resolve(&second, &reads, &ctx_a, Default::default())
+		.await
+		.expect("resolved after");
+	assert!(after.hold(&ctx_a), "matches the context it was resolved against");
+	assert!(!after.hold(&ctx_b), "distinguishes a different `$tag` after catalog change");
+	assert!(!second.holds_fields_for_test(ns, db_id, &plain));
+	second.cancel().await.expect("cancelled");
+
+	let third = ds.transaction(TransactionType::Read).await.expect("a transaction");
+	let cached = super::units::ContextDeps::resolve(&third, &reads, &ctx_b, Default::default())
+		.await
+		.expect("resolved from cache");
+	assert!(cached.hold(&ctx_b), "cached hit matches `$tag` = beta");
+	assert!(!cached.hold(&ctx_a), "cached hit still distinguishes `$tag` = alpha");
+	assert!(!third.holds_fields_for_test(ns, db_id, &plain));
+	third.cancel().await.expect("cancelled");
+}

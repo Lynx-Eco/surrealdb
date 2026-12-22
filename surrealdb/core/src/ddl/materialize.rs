@@ -152,7 +152,8 @@ pub(crate) async fn validate(
 }
 
 /// The field whose `MATERIALIZE INTO` clause fills the field `dest` of table `table`, with its
-/// table, if one does.
+/// table, if one does. Reads only the database's `REFERENCE` fields so that checking a field
+/// change compiles no non-reference field of any other table.
 async fn filler(
 	txn: &Transaction,
 	ns: NamespaceId,
@@ -160,15 +161,17 @@ async fn filler(
 	table: &TableName,
 	dest: &Idiom,
 ) -> Result<Option<(TableName, Idiom)>> {
-	for definition in txn.all_tb(ns, db, None).await?.iter() {
-		for field in txn.all_tb_fields(ns, db, &definition.name, None).await?.iter() {
+	let referencing = txn.reference_fields(ns, db, None).await?;
+	txn.note_references_read(ns, db, Some(table));
+	for (from, fields) in referencing.tables.iter() {
+		for field in fields.iter() {
 			let fills = field
 				.reference
 				.as_ref()
 				.and_then(|reference| reference.materialize.as_ref())
 				.is_some_and(|m| m.table == *table && m.field == *dest);
 			if fills {
-				return Ok(Some((definition.name.clone(), field.name.clone())));
+				return Ok(Some((from.clone(), field.name.clone())));
 			}
 		}
 	}
@@ -201,11 +204,13 @@ pub(crate) async fn refuse_removing_table(
 	db: DatabaseId,
 	table: &TableName,
 ) -> Result<()> {
-	for definition in txn.all_tb(ns, db, None).await?.iter() {
-		if definition.name == *table {
+	let referencing = txn.reference_fields(ns, db, None).await?;
+	txn.note_references_read(ns, db, Some(table));
+	for (from, fields) in referencing.tables.iter() {
+		if from == table {
 			continue;
 		}
-		for field in txn.all_tb_fields(ns, db, &definition.name, None).await?.iter() {
+		for field in fields.iter() {
 			let fills = field
 				.reference
 				.as_ref()
@@ -213,9 +218,8 @@ pub(crate) async fn refuse_removing_table(
 				.is_some_and(|m| m.table == *table);
 			if fills {
 				return Err(refuse(format!(
-					"Table `{table}` cannot be removed while the MATERIALIZE INTO clause of field `{}` of table `{}` fills one of its fields",
+					"Table `{table}` cannot be removed while the MATERIALIZE INTO clause of field `{}` of table `{from}` fills one of its fields",
 					field.name.to_raw_string(),
-					definition.name
 				)));
 			}
 		}

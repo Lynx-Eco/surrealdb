@@ -382,7 +382,7 @@ impl ContextDeps {
 		ctx: &crate::ctx::FrozenContext,
 		also: std::collections::BTreeSet<String>,
 	) -> Option<Self> {
-		use crate::catalog::providers::{DatabaseProvider, TableProvider};
+		use crate::catalog::providers::DatabaseProvider;
 		use crate::expr::visit::Visit as _;
 		let mut also = also;
 		for (_, _, name) in &reads.params {
@@ -409,12 +409,6 @@ impl ContextDeps {
 				Err(_) => return None,
 			}
 		}
-		let mut names = crate::exec::ir::cache::names::Collector::params(also);
-		for (ns, db, name) in &reads.functions {
-			if let Ok(def) = txn.get_db_function(*ns, *db, name, None).await {
-				let _ = def.permissions.visit(&mut names);
-			}
-		}
 		let mut tables: Vec<(NamespaceId, DatabaseId, crate::val::TableName)> =
 			reads.tables.iter().cloned().collect();
 		for (ns, db, tb) in &reads.named_tables {
@@ -422,50 +416,16 @@ impl ContextDeps {
 				tables.push((def.namespace_id, def.database_id, tb.clone()));
 			}
 		}
+		let units = ctx.compiled_units();
 		for (ns, db, tb) in &tables {
-			if let Some(def) = txn.get_tb(*ns, *db, tb, None).await.ok()? {
+			also.extend(
+				table_names(txn, units.map(Arc::as_ref), *ns, *db, tb).await?.iter().cloned(),
+			);
+		}
+		let mut names = crate::exec::ir::cache::names::Collector::params(also);
+		for (ns, db, name) in &reads.functions {
+			if let Ok(def) = txn.get_db_function(*ns, *db, name, None).await {
 				let _ = def.permissions.visit(&mut names);
-				if let Some(view) = &def.view {
-					let _ = view.visit_clauses(&mut names);
-				}
-			}
-			// Read fields and events without keeping what is compiled. The reads a compilation
-			// records can name every table of the database (the speculation's walk notes each),
-			// and only the names the clauses hold are wanted here.
-			for field in txn.all_tb_fields_unkept(*ns, *db, tb).await.ok()?.iter() {
-				for expr in [&field.value, &field.assert, &field.computed].into_iter().flatten() {
-					let _ = expr.visit(&mut names);
-				}
-				if let crate::catalog::DefineDefault::Set(expr)
-				| crate::catalog::DefineDefault::Always(expr) = &field.default
-				{
-					let _ = expr.visit(&mut names);
-				}
-				if let Some(reference) = &field.reference {
-					let _ = reference.visit(&mut names);
-				}
-				for permission in
-					[&field.select_permission, &field.create_permission, &field.update_permission]
-				{
-					let _ = permission.visit(&mut names);
-				}
-			}
-			for event in txn.all_tb_events_unkept(*ns, *db, tb).await.ok()?.iter() {
-				let _ = event.when.visit(&mut names);
-				for expr in &event.then {
-					let _ = expr.visit(&mut names);
-				}
-			}
-			for index in txn.all_tb_indexes(*ns, *db, tb, None).await.ok()?.iter() {
-				for col in &index.cols {
-					let _ = col.visit(&mut names);
-				}
-				for expr in index.key_exprs.iter().flatten().flatten() {
-					let _ = expr.visit(&mut names);
-				}
-				if let Some(cond) = index.guard_cond() {
-					let _ = cond.0.visit(&mut names);
-				}
 			}
 		}
 		for (ns, db, name) in &reads.params {
@@ -510,6 +470,127 @@ impl ContextDeps {
 			_ => false,
 		})
 	}
+}
+
+fn stored_expr_has_param(text: &crate::catalog::ExprText) -> bool {
+	text.as_str().as_bytes().contains(&b'$')
+}
+
+fn stored_perm_has_param(perm: &crate::catalog::StoredPermission) -> bool {
+	matches!(perm, crate::catalog::StoredPermission::Specific(text) if stored_expr_has_param(text))
+}
+
+/// Whether a stored field may hold a clause [`table_names`] reads a name from: a clause or
+/// permission whose text has a `$`, or a `REFERENCE` clause, which is walked whole.
+fn stored_field_has_param_candidate(field: &crate::catalog::StoredFieldDefinition) -> bool {
+	field.value.as_ref().is_some_and(stored_expr_has_param)
+		|| field.assert.as_ref().is_some_and(stored_expr_has_param)
+		|| field.computed.as_ref().is_some_and(stored_expr_has_param)
+		|| field.default.expression().is_some_and(stored_expr_has_param)
+		|| stored_perm_has_param(&field.select_permission)
+		|| stored_perm_has_param(&field.create_permission)
+		|| stored_perm_has_param(&field.update_permission)
+		|| field.reference.is_some()
+}
+
+/// A table, by namespace, database, name and catalog version: the key of the names its
+/// definitions refer to ([`CompiledUnits::table_names`]).
+pub(crate) type TableNamesKey = (NamespaceId, DatabaseId, crate::val::TableName, uuid::Uuid);
+
+/// The `$` names `tb`'s definition (its permissions and view) and its fields', events' and
+/// indexes' clauses read from the frame around them, as `txn` reads them; `None` where a
+/// definition cannot be read. The row names a clause's region binds (`$value`, `$before`,
+/// `$this`, ...) are not among them ([`crate::exec::ir::cache::slots::StoredNames`]): the region
+/// binds them to its own arguments, so an event that writes another table, where they take a new
+/// value for every record, does not compile that table's stages again for each.
+///
+/// The names of a table stamped with a catalog version are kept in `units` by that version,
+/// which every change to the table's definition, fields, events or indexes stamps afresh
+/// ([`crate::kvs::Transaction::stamp_catalog_version`]), as the table's other units are kept
+/// ([`super::compile_cache::ObjectVersion::Stamped`]). A compilation that resolves the context
+/// of every table of the database then reads each table's version rather than its whole field
+/// list: a write whose target is evaluated compiles its stage bundle again for each new value
+/// a name the bundle depends on takes, as in a loop over the rows it deletes. Only the names
+/// are kept, never the compiled definitions. The definitions of a table that no version
+/// stamps, or read with no units, by a speculation or by a transaction with definitions it has
+/// not stamped ([`crate::kvs::Transaction::has_unstamped_definitions`]), are read for this
+/// request alone.
+async fn table_names(
+	txn: &crate::kvs::Transaction,
+	units: Option<&CompiledUnits>,
+	ns: NamespaceId,
+	db: DatabaseId,
+	tb: &crate::val::TableName,
+) -> Option<Arc<std::collections::BTreeSet<String>>> {
+	use crate::catalog::providers::TableProvider;
+	// A speculation's view keeps nothing: its versions may never be committed. Nor does a
+	// transaction between a table's definitions and their stamp: the version it reads names the
+	// definitions as they were, and the names are read from them as they are.
+	let units = units.filter(|_| !txn.speculating() && !txn.has_unstamped_definitions());
+	// The version read notes the read of the table the definitions' reads note.
+	let key = match units {
+		Some(_) => {
+			txn.catalog_version(ns, db, tb).await.ok()?.map(|version| (ns, db, tb.clone(), version))
+		}
+		None => None,
+	};
+	if let (Some(units), Some(key)) = (units, &key)
+		&& let Some(held) = units.table_names(key)
+	{
+		return Some(held);
+	}
+	let mut names = crate::exec::ir::cache::slots::StoredNames::default();
+	if let Some(def) = txn.get_tb(ns, db, tb, None).await.ok()? {
+		let permissions = &def.permissions;
+		for permission in
+			[&permissions.select, &permissions.create, &permissions.update, &permissions.delete]
+		{
+			names.permission(permission);
+		}
+		if let Some(view) = &def.view {
+			names.view(view);
+		}
+	}
+	// Read without keeping what is compiled: the reads a compilation records can name every
+	// table of the database (the speculation's walk over every table notes each), and only the
+	// `$` names the clauses hold are wanted here.
+	for field in txn
+		.all_tb_fields_unkept_matching(ns, db, tb, stored_field_has_param_candidate)
+		.await
+		.ok()?
+		.iter()
+	{
+		for expr in [&field.value, &field.assert].into_iter().flatten() {
+			names.field_value(expr);
+		}
+		if let Some(expr) = &field.computed {
+			names.computed(expr);
+		}
+		if let crate::catalog::DefineDefault::Set(expr)
+		| crate::catalog::DefineDefault::Always(expr) = &field.default
+		{
+			names.field_value(expr);
+		}
+		if let Some(reference) = &field.reference {
+			names.reference(reference);
+		}
+		for permission in
+			[&field.select_permission, &field.create_permission, &field.update_permission]
+		{
+			names.permission(permission);
+		}
+	}
+	for event in txn.all_tb_events_unkept(ns, db, tb).await.ok()?.iter() {
+		names.event(&event.when, &event.then);
+	}
+	for index in txn.all_tb_indexes(ns, db, tb, None).await.ok()?.iter() {
+		names.index(index);
+	}
+	let names = Arc::new(names.into_names());
+	if let (Some(units), Some(key)) = (units, key) {
+		units.keep_table_names(key, Arc::clone(&names));
+	}
+	Some(names)
 }
 
 /// The most bytes of a statement that reads no request variable that may be kept for later
@@ -598,6 +679,10 @@ pub(crate) struct CompiledUnits {
 	/// function, version and values ([`super::call_unit::specialised`]),
 	/// at most `ExecConfig::specialised_body_cache_size` of them.
 	specialised_bodies: super::compile_cache::UnitCache<Arc<Program>>,
+	/// The `$` names each table's definitions refer to, by table and catalog version
+	/// ([`table_names`]): kept in place of the tables' compiled definitions.
+	table_names:
+		Option<quick_cache::sync::Cache<TableNamesKey, Arc<std::collections::BTreeSet<String>>>>,
 	/// How many distinct argument values a function's body is compiled for
 	/// before its calls run its generic body (`ExecConfig::specialised_body_values`).
 	specialised_values: usize,
@@ -681,6 +766,7 @@ impl CompiledUnits {
 			specialised_bodies: super::compile_cache::UnitCache::functions(
 				crate::exec::config::ExecConfig::default().specialised_body_cache_size,
 			),
+			table_names: (capacity > 0).then(|| quick_cache::sync::Cache::new(capacity)),
 			specialised_values: crate::exec::config::ExecConfig::default().specialised_body_values,
 			specialised_arg_bytes: crate::exec::config::ExecConfig::default()
 				.specialised_body_max_arg_bytes,
@@ -737,6 +823,28 @@ impl CompiledUnits {
 		self.function_bodies.clear();
 		self.function_calls.clear();
 		self.specialised_bodies.clear();
+		if let Some(names) = &self.table_names {
+			names.clear();
+		}
+	}
+
+	/// The names kept for a table at a catalog version ([`table_names`]).
+	pub(crate) fn table_names(
+		&self,
+		key: &TableNamesKey,
+	) -> Option<Arc<std::collections::BTreeSet<String>>> {
+		self.table_names.as_ref()?.get(key)
+	}
+
+	/// Keep `names` for a table at a catalog version ([`table_names`]).
+	pub(crate) fn keep_table_names(
+		&self,
+		key: TableNamesKey,
+		names: Arc<std::collections::BTreeSet<String>>,
+	) {
+		if let Some(cache) = &self.table_names {
+			cache.insert(key, names);
+		}
 	}
 
 	/// How many keys the node keeps units for, across its kinds of unit.

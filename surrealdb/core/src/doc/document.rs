@@ -330,10 +330,12 @@ impl NsDbTbMutCtx {
 		let ns = parent.ns.namespace_id;
 		// Get the database id
 		let db = parent.db.database_id;
-		// Fetch the cache if we can use it
+		// Fetch the cache if we can use it. Between a definition and its stamp
+		// the table's cache stamps are those of the state before the write, and
+		// the lists are read as written: nothing is served or kept by them.
 		let cache = match version {
-			None => ctx.get_cache(),
-			Some(_) => None,
+			None if !txn.has_unstamped_definitions() => ctx.get_cache(),
+			_ => None,
 		};
 		// Build the document context. Definitions arrive pre-compiled from
 		// the transaction; the datastore cache holds them across

@@ -213,9 +213,12 @@ impl Eq for SeenAt {}
 
 impl CatalogDeps {
 	/// The state `txn` holds each entry `reads` names in; `None` for an
-	/// opaque recording, or one naming an entry that cannot be read.
+	/// opaque recording, or one naming an entry that cannot be read, and for a
+	/// transaction with definitions it has not stamped: a version it reads can
+	/// name the definitions as they were before it wrote them
+	/// ([`Transaction::has_unstamped_definitions`]).
 	pub(crate) async fn resolve(txn: &Transaction, reads: &CatalogReads) -> Option<Self> {
-		if reads.opaque {
+		if reads.opaque || txn.has_unstamped_definitions() {
 			return None;
 		}
 		let mut deps = Self::default();
