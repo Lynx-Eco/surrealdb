@@ -429,27 +429,33 @@ mod tests {
 	/// LYNX PATCH (t_39b4c0daf8c7): an event whose `WHEN` is never truthy for the action states
 	/// its `WHEN` alone, and no `THEN` clause, as an `ASYNC` event does; for an action it can fire
 	/// for, it states every `THEN` clause. The shape agrees with the definitions either way.
+	///
+	/// LYNX PATCH (t_1af87a9a786e): the third event has the live sync tombstone form, whose
+	/// unreached operand is a call.
 	#[test]
 	fn an_event_that_never_fires_for_the_action_states_no_then_clause() {
 		let definitions: Arc<[EventDefinition]> = Arc::from(vec![
 			sync("gone", "$event = 'DELETE' AND $quiet != true", &["(CREATE log)", "(CREATE b)"]),
 			sync("always", "true", &["(CREATE c)"]),
+			sync("tombstone", "$event = 'DELETE' AND !fn::sync_deleting()", &["(CREATE tomb)"]),
 		]);
 		let update = events_over(&definitions, Action::Update);
 		assert!(update.attrs.events[0].then.is_empty());
 		assert_eq!(update.attrs.events[1].then.len(), 1);
-		assert_eq!(update.attrs.region_kinds().len(), 3, "two WHENs and one THEN");
-		assert_eq!(update.regions.len(), 3);
+		assert!(update.attrs.events[2].then.is_empty());
+		assert_eq!(update.attrs.region_kinds().len(), 4, "three WHENs and one THEN");
+		assert_eq!(update.regions.len(), 4);
 		assert_eq!(update.attrs.fault(), None);
 		let delete = events_over(&definitions, Action::Delete);
 		assert_eq!(delete.attrs.events[0].then.len(), 2);
-		assert_eq!(delete.attrs.region_kinds().len(), 5);
+		assert_eq!(delete.attrs.events[2].then.len(), 1);
+		assert_eq!(delete.attrs.region_kinds().len(), 7);
 		assert_eq!(delete.attrs.fault(), None);
 		let mut stated = update.attrs;
 		stated.events[0].then = delete.attrs.events[0].then.clone();
 		assert!(stated.fault().is_some(), "a THEN stated for an event that never fires disagrees");
 		let lowered = lower(&container(definitions.to_vec(), truth)).expect("the unit lowers");
-		assert_eq!(lowered.program.host_code.len(), 3);
+		assert_eq!(lowered.program.host_code.len(), 4);
 	}
 
 	/// What a clause spends of the computation-depth budget is what its shape states, and the run
