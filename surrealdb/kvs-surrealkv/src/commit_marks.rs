@@ -9,7 +9,8 @@
 //! - A tick reads the count of marks before it syncs, and records that count as synced only after
 //!   the sync succeeded. A commit that marks while the sync runs, or after the read, leaves the
 //!   count above the synced one, so the next tick syncs again. A failed sync records nothing, so
-//!   the next tick tries again.
+//!   it is tried again: an interval after the next commit, or after a wait that grows with each
+//!   failure when none comes.
 //! - A commit whose caller stopped waiting for it (its future was dropped inside the commit
 //!   call) may still be written to the log afterwards by the engine's commit pipeline, with no
 //!   later mark. It marks when it is dropped, and the flusher then syncs on each of the next
@@ -73,6 +74,13 @@ impl CommitMarks {
 		} else {
 			None
 		}
+	}
+
+	/// Whether a commit marked since the last sync started. Unlike [`CommitMarks::pending_since`]
+	/// it starts no interval, so the next mark still wakes the flusher.
+	#[cfg(not(target_family = "wasm"))]
+	pub(super) fn marked_since_sync(&self) -> bool {
+		self.clock().first.lock().is_some()
 	}
 
 	/// A mark for a commit about to be handed to the engine. Call [`CommitMark::finish`] once the
