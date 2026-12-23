@@ -498,7 +498,9 @@ impl SinkFrame<'_> {
 #[cfg(test)]
 pub(super) mod test_sink {
 	use std::collections::HashMap;
-	use std::sync::{LazyLock, Mutex};
+	use std::sync::atomic::{AtomicU64, Ordering};
+	use std::sync::{Arc, LazyLock, Mutex};
+	use std::time::Duration;
 
 	#[derive(Clone, Copy)]
 	enum Mode {
@@ -605,6 +607,45 @@ pub(super) mod test_sink {
 			crate::kvs::testing::RetryableConflictSite::ConcurrentIndexInitialBatch,
 			node,
 		)
+	}
+
+	/// A counter of committed writes, and how far it moves inside each held batch.
+	type WriteLoad = (Arc<AtomicU64>, u64);
+
+	static WRITE_LOAD: LazyLock<Mutex<HashMap<uuid::Uuid, WriteLoad>>> =
+		LazyLock::new(Default::default);
+
+	/// Holds every initial batch of `node`'s builds open, just before its commit, until
+	/// `committed` has grown by `writes`: each batch then has that many writes commit inside its
+	/// transaction, however fast the host scans or writes. Dropping the guard releases a held
+	/// batch.
+	pub(in crate::kvs::index) fn hold_batches_for_writes(
+		node: uuid::Uuid,
+		committed: Arc<AtomicU64>,
+		writes: u64,
+	) -> WriteLoadGuard {
+		WRITE_LOAD.lock().unwrap_or_else(|p| p.into_inner()).insert(node, (committed, writes));
+		WriteLoadGuard(node)
+	}
+
+	pub(in crate::kvs::index) struct WriteLoadGuard(uuid::Uuid);
+
+	impl Drop for WriteLoadGuard {
+		fn drop(&mut self) {
+			WRITE_LOAD.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+		}
+	}
+
+	/// Waits out a [`hold_batches_for_writes`] of `node`, if there is one.
+	pub(in crate::kvs::index) async fn wait_for_write_load(node: uuid::Uuid) {
+		let load = || WRITE_LOAD.lock().unwrap_or_else(|p| p.into_inner()).get(&node).cloned();
+		let Some((committed, writes)) = load() else {
+			return;
+		};
+		let target = committed.load(Ordering::Relaxed) + writes;
+		while load().is_some() && committed.load(Ordering::Relaxed) < target {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
 	}
 
 	pub(in crate::kvs::index) fn record_apply(node: uuid::Uuid) {

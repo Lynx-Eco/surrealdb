@@ -6096,6 +6096,8 @@ impl Building {
 						)
 						.await?;
 						#[cfg(test)]
+						super::kind::test_sink::wait_for_write_load(self.ctx.node_id()).await;
+						#[cfg(test)]
 						super::kind::test_sink::maybe_hold_batch(self.ctx.node_id())?;
 						#[cfg(test)]
 						maybe_inject_initial_batch_commit_error(self.ctx.node_id())?;

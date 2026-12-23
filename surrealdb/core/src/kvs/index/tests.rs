@@ -19196,7 +19196,7 @@ struct BuildUnderWritesOutcome {
 	scan_progressed: bool,
 	/// Whether the index published `Online` once the writer stopped.
 	published: bool,
-	/// Highest `initial` counter the durable state reported.
+	/// Highest `initial` counter the durable state reported while the writer ran.
 	max_initial: u64,
 	/// Highest writer ticket allocated while the build was still `Building`.
 	/// Zero means the writes never produced an index mutation, so they never
@@ -19214,6 +19214,10 @@ struct BuildUnderWritesOutcome {
 /// defined once the writer is demonstrably committing, so the scan starts
 /// against established load instead of racing the writer's ramp-up. The writer
 /// runs for the whole build and is stopped before the assertions.
+///
+/// The load is a count, not a rate: every batch of the scan is held open until
+/// the writer has committed `WRITES_PER_BATCH` more writes, so how many
+/// writes land inside a batch does not depend on the host.
 async fn concurrent_build_under_table_writes(
 	writer_sql: fn(u64) -> String,
 	scan_timeout: Duration,
@@ -19223,6 +19227,8 @@ async fn concurrent_build_under_table_writes(
 	const RECORDS: usize = 4000;
 	/// Writes the writer must commit before the build is defined.
 	const WRITES_BEFORE_BUILD: u64 = 50;
+	/// Writes that commit inside each scan batch's transaction.
+	const WRITES_PER_BATCH: u64 = 50;
 
 	let (ds, session) = new_index_test_ds().await?;
 	execute_all(
@@ -19274,6 +19280,12 @@ async fn concurrent_build_under_table_writes(
 	})
 	.await
 	.map_err(|_| anyhow::anyhow!("the writer never reached the pre-build write threshold"))?;
+
+	let load = super::kind::test_sink::hold_batches_for_writes(
+		ds.id(),
+		Arc::clone(&committed),
+		WRITES_PER_BATCH,
+	);
 
 	// The writer touches the table definition's cached index list, so the
 	// schema statement can hit statement-level conflicts under this load.
@@ -19327,6 +19339,8 @@ async fn concurrent_build_under_table_writes(
 
 	stop.store(true, Ordering::Relaxed);
 	let _ = writer.await;
+	// No write is left to release a batch that is still held.
+	drop(load);
 
 	// `timeout` nests the polling result inside its own, so only the outer
 	// error means "it did not happen in time". A failure reading durable state
@@ -19347,7 +19361,6 @@ async fn concurrent_build_under_table_writes(
 	let published = timeout(BUILD_PUBLISH_TIMEOUT, async {
 		loop {
 			let state = durable_build_state(&ds, &ikb).await?;
-			max_initial = max_initial.max(state.initial.unwrap_or(0));
 			if state.phase == IndexBuildPhase::Online {
 				return Ok::<_, anyhow::Error>(());
 			}
@@ -19362,10 +19375,10 @@ async fn concurrent_build_under_table_writes(
 	};
 
 	let committed = committed.load(Ordering::Relaxed);
+	// A scan that covered the seeded records did so in at least one held batch.
 	assert!(
-		committed > 100,
-		"the writer only committed {committed} writes — too little load for this test to mean \
-		 anything"
+		!scan_progressed || committed >= WRITES_BEFORE_BUILD + WRITES_PER_BATCH,
+		"the scan finished after {committed} writes: its batches were not held for the writer"
 	);
 	Ok(BuildUnderWritesOutcome {
 		scan_progressed,
