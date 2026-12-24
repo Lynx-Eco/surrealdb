@@ -257,6 +257,7 @@ AccessRecordNoSignup	{ cause: NONE, code: -32000, kind: 'NotAllowed', message: '
 AccessRecordNoSignin	{ cause: NONE, code: -32000, kind: 'NotAllowed', message: 'This record access method does not allow signin' }
 AccessBearerMissingKey	{ cause: NONE, code: -32000, kind: 'Internal', message: 'This bearer access method requires a key to be provided' }
 AccessGrantBearerInvalid	{ cause: NONE, code: -32000, kind: 'Internal', message: 'This bearer access grant has an invalid format' }
+StorageUnavailable	{ cause: NONE, code: -32001, details: { kind: 'ConnectionFailed' }, kind: 'Connection', message: 'The storage engine is temporarily unavailable' }
 Thrown	{ cause: NONE, code: -32006, kind: 'Thrown', message: 'An error occurred: sample' }
 NsEmpty	{ cause: NONE, code: -32600, details: { kind: 'NamespaceEmpty' }, kind: 'Validation', message: 'Specify a namespace to use' }
 DbEmpty	{ cause: NONE, code: -32600, details: { kind: 'DatabaseEmpty' }, kind: 'Validation', message: 'Specify a database to use' }

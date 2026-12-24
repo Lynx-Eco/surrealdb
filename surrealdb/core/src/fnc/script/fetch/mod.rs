@@ -304,7 +304,7 @@ mod test {
 					").unwrap();
 
 					$($t)*
-				}).await;
+				}).await.unwrap();
 			}
 		};
 	}
