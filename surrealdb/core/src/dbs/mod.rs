@@ -35,8 +35,11 @@ pub(crate) use self::capture::ParameterCapturePass;
 pub(crate) use self::executor::Executor;
 pub(crate) use self::options::{Force, NoWriteFrame, Options};
 pub use self::session::{
-	AuthPrincipalSnapshot, SequenceSession, Session, SessionData, StoredRpcSession, TempOnCommit,
-	TempTableEntry, TempTableSession, complete_credential,
+	AuthPrincipalSnapshot, CatalogUserCheck, SequenceSession, Session, SessionData,
+	StoredRpcSession, TempOnCommit, TempTableEntry, TempTableSession, canonical_roles,
+	clear_session_auth, complete_credential, method_allows_expired_session,
+	method_skips_catalog_reverify, reconciled_session_exp, reverify_catalog_user,
+	token_claims_digest,
 };
 pub(crate) use self::session::{durable_session, restore_session};
 pub(crate) use self::sort_error::SortError;

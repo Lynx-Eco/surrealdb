@@ -152,6 +152,13 @@ impl Pass {
 		self.progress = Progress::More;
 		e.context(PassFailure(self))
 	}
+
+	/// Wraps an error from a pre-lease read-only peek under
+	/// [`TaskLeaseState::Unknown`], so a transient storage error before the
+	/// pass checks its lease is not attributed to the lease holder.
+	pub(crate) fn pre_lease_failed(e: anyhow::Error) -> anyhow::Error {
+		Self::done(TaskLeaseState::Unknown).failed(e)
+	}
 }
 
 /// A pass's report, carried as `anyhow` context by the error that ended the
@@ -378,9 +385,8 @@ impl Job {
 
 	/// The lease standing a pass of this job is reported under when it fails
 	/// before reporting one, other than on the lease check itself (see
-	/// [`failure_lease`]). A leased job's failures are attributed to the
-	/// holder: a node that never held the lease returns without doing
-	/// anything else that could fail.
+	/// [`failure_lease`]) or a pre-lease peek (see [`Pass::pre_lease_failed`]).
+	/// A leased job's unannotated failures are attributed to the holder.
 	fn lease_on_failure(self) -> TaskLeaseState {
 		match self {
 			Self::EventAdoption

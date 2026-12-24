@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::access::{
 	access_session, authenticate_generic, authenticate_record, create_refresh_token_record,
-	reset_previous_principal, revoke_refresh_token_record, session_data_for_record,
+	reset_previous_principal, rotate_refresh_token_record, session_data_for_record,
 };
 use super::verify::{verify_db_creds, verify_ns_creds, verify_root_creds};
 use super::{Actor, Level, Role};
@@ -99,7 +99,7 @@ pub async fn signin(
 	let db = vars.get("DB").or_else(|| vars.get("db")).cloned();
 	let ac = vars.get("AC").or_else(|| vars.get("ac")).cloned();
 	// Check if the parameters exist
-	match (ns, db, ac) {
+	let res = match (ns, db, ac) {
 		// DB signin with access method
 		(Some(ns), Some(db), Some(ac)) => {
 			// Process the provided values
@@ -182,7 +182,8 @@ pub async fn signin(
 			}
 		}
 		_ => Err(anyhow::Error::new(AuthError::NoSigninTarget)),
-	}
+	};
+	res.map_err(|e| crate::iam::sanitize_storage_error(kvs, e))
 }
 
 /// Authenticates a user using a database access method.
@@ -450,6 +451,9 @@ pub async fn db_access(
 									"Unexpected error found while executing a SIGNIN clause: {e}"
 								);
 								Err(anyhow::Error::new(AuthError::UnexpectedAuth))
+							} else if crate::iam::is_storage_unavailable(&e) {
+								debug!("Storage unavailable while executing a SIGNIN clause: {e}");
+								Err(e)
 							} else {
 								// Otherwise, return a generic error unless it should be
 								// forwarded
@@ -543,8 +547,14 @@ pub async fn db_user(
 				_ => Err(anyhow::Error::new(AuthError::TokenMakingFailed)),
 			}
 		}
-		// The password did not verify
+		// The password did not verify or storage was unavailable
 		Err(e) => {
+			if crate::iam::is_storage_unavailable(&e) {
+				debug!(
+					"Storage unavailable while verifying signin credentials for user `{user}` in database `{ns}/{db}`: {e}"
+				);
+				return Err(e);
+			}
 			debug!(
 				"Failed to verify signin credentials for user `{user}` in database `{ns}/{db}`: {e}"
 			);
@@ -633,8 +643,14 @@ pub async fn ns_user(
 				_ => Err(anyhow::Error::new(AuthError::TokenMakingFailed)),
 			}
 		}
-		// The password did not verify
+		// The password did not verify or storage was unavailable
 		Err(e) => {
+			if crate::iam::is_storage_unavailable(&e) {
+				debug!(
+					"Storage unavailable while verifying signin credentials for user `{user}` in namespace `{ns}`: {e}"
+				);
+				return Err(e);
+			}
 			debug!(
 				"Failed to verify signin credentials for user `{user}` in namespace `{ns}`: {e}"
 			);
@@ -688,8 +704,14 @@ pub async fn root_user(
 				_ => Err(anyhow::Error::new(AuthError::TokenMakingFailed)),
 			}
 		}
-		// The password did not verify
+		// The password did not verify or storage was unavailable
 		Err(e) => {
+			if crate::iam::is_storage_unavailable(&e) {
+				debug!(
+					"Storage unavailable while verifying signin credentials for user `{user}` in root: {e}"
+				);
+				return Err(e);
+			}
 			debug!("Failed to verify signin credentials for user `{user}` in root: {e}");
 			Err(anyhow::Error::new(AuthError::InvalidAuth))
 		}
@@ -828,8 +850,12 @@ pub(crate) async fn signin_bearer(
 								"Error retrieving user for bearer access to database `{}/{}`: {}",
 								ns.name, db.name, e
 							);
-							// Return opaque error to avoid leaking grant subject existence.
-							anyhow::Error::new(AuthError::InvalidAuth)
+							if crate::iam::is_storage_unavailable(&e) {
+								e
+							} else {
+								// Return opaque error to avoid leaking grant subject existence.
+								anyhow::Error::new(AuthError::InvalidAuth)
+							}
 						}
 					)
 				);
@@ -849,8 +875,12 @@ pub(crate) async fn signin_bearer(
 							"Error retrieving user for bearer access to namespace `{}`: {}",
 							ns.name, e
 						);
-						// Return opaque error to avoid leaking grant subject existence.
-						anyhow::Error::new(AuthError::InvalidAuth)
+						if crate::iam::is_storage_unavailable(&e) {
+							e
+						} else {
+							// Return opaque error to avoid leaking grant subject existence.
+							anyhow::Error::new(AuthError::InvalidAuth)
+						}
 					})
 				);
 				match res {
@@ -866,8 +896,12 @@ pub(crate) async fn signin_bearer(
 					tx,
 					tx.get_root_user(user, None).await.map_err(|e| {
 						debug!("Error retrieving user for bearer access to root: {e}");
-						// Return opaque error to avoid leaking grant subject existence.
-						anyhow::Error::new(AuthError::InvalidAuth)
+						if crate::iam::is_storage_unavailable(&e) {
+							e
+						} else {
+							// Return opaque error to avoid leaking grant subject existence.
+							anyhow::Error::new(AuthError::InvalidAuth)
+						}
 					})
 				);
 				match res {
@@ -904,7 +938,11 @@ pub(crate) async fn signin_bearer(
 							"Error checking record existence for refresh access to database `{}/{}`: {e}",
 							ns.name, db.name
 						);
-						anyhow::Error::new(AuthError::InvalidAuth)
+						if crate::iam::is_storage_unavailable(&e) {
+							e
+						} else {
+							anyhow::Error::new(AuthError::InvalidAuth)
+						}
 					})
 			);
 			tx.cancel().await?;
@@ -1007,18 +1045,11 @@ pub(crate) async fn signin_bearer(
 			match &subject {
 				catalog::Subject::Record(rid) => {
 					if let (Some(ns), Some(db)) = (&ns, &db) {
-						// Revoke the used refresh token.
-						revoke_refresh_token_record(
+						// Revoke the used refresh token and issue its replacement in one write
+						// transaction so an unapplied commit leaves the presented grant usable.
+						let refresh = rotate_refresh_token_record(
 							kvs,
 							gr.id.clone(),
-							gr.ac.clone(),
-							&ns.name,
-							&db.name,
-						)
-						.await?;
-						// Create a new refresh token to replace it.
-						let refresh = create_refresh_token_record(
-							kvs,
 							gr.ac.clone(),
 							&ns.name,
 							&db.name,

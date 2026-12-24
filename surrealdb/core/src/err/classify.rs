@@ -828,6 +828,12 @@ pub(crate) fn classify_iam_error(error: &crate::iam::Error) -> &'static str {
 		| Error::AccessInvalidExpiration
 		| Error::AccessBearerMissingKey
 		| Error::AccessGrantBearerInvalid => INTERNAL,
+		Error::StorageUnavailable {
+			retryable: true,
+		} => CLIENT,
+		Error::StorageUnavailable {
+			retryable: false,
+		} => INTERNAL,
 	}
 }
 

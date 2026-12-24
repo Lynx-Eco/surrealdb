@@ -1108,11 +1108,12 @@ pub struct Datastore {
 	/// [`ReclaimKind::is_doc_id`].
 	reclaim_sightings: parking_lot::Mutex<BTreeMap<Vec<u8>, u64>>,
 	/// Since when, in unix milliseconds, [`Self::reclaim_sightings`] has been
-	/// kept without a break: set by the first walk that holds the lease, and
-	/// reset to `0` (unset) when a pass finds the lease elsewhere and the
-	/// sightings are forgotten. An entry queued after it that holds no sighting
-	/// has not been seen yet, rather than seen and forgotten, so the backstop
-	/// that stamps a forgotten one leaves it to be sighted.
+	/// kept without a break: set by the first walk that holds the lease or by a
+	/// pre-lease pass that observes an empty queue, and reset to `0` (unset)
+	/// when a pass finds the lease elsewhere and the sightings are forgotten. An
+	/// entry queued after it that holds no sighting has not been seen yet,
+	/// rather than seen and forgotten, so the backstop that stamps a forgotten
+	/// one leaves it to be sighted.
 	reclaim_sightings_since: std::sync::atomic::AtomicU64,
 	/// The changefeed-collection sweep in progress, or one not begun between
 	/// sweeps. This node's alone: the sweep runs under a lease, and a node the
@@ -1808,6 +1809,11 @@ impl CompactionDrain {
 	fn passes(&self, key: &[u8], ikb: Option<&IndexKeyBase>) -> bool {
 		ikb.is_some_and(|ikb| !self.kept.contains(key) && !self.retained.contains(ikb))
 	}
+
+	/// Whether this drain holds no carried queue state from earlier batches.
+	fn has_no_queue_state(&self) -> bool {
+		self.kept.is_empty() && self.retained.is_empty() && self.passed.is_empty()
+	}
 }
 
 /// Where the index-compaction drain stands between the calls that run it.
@@ -1815,10 +1821,10 @@ impl CompactionDrain {
 /// A drain is one run of the queue's rotation until it ends: on a lap that
 /// acted on nothing, or once a sole writer's pass has covered the whole queue,
 /// in either case with a sweep of the defined indexes that queued nothing.
-/// A call that stops before then — at its batch budget, at a cleanup that did
-/// not commit, or at a lease another node took — leaves the drain here for the
-/// next call to continue; the call that ends it resets this, so the next call
-/// begins a drain of its own from the head of the queue.
+/// A call that stops before then (at its batch budget or at a cleanup that did
+/// not commit) leaves the drain here for the next call to continue; the call
+/// that ends it, or that loses the lease to another node, resets this so the
+/// next call begins a fresh drain from the head of the queue.
 #[derive(Clone, Default)]
 struct CompactionCursor {
 	/// The queue position the last batch covered, or `None` at the head.
@@ -6288,6 +6294,20 @@ impl Datastore {
 		let lh = if self.is_read_only() {
 			None
 		} else {
+			if self.rpc_session_cursor.lock().is_none() {
+				let empty = async {
+					let full = SessionPrefix {}.range()?;
+					let txn = self.transaction(Read).await?;
+					let keys = catch!(txn, txn.keys(full, 1, 0, None).await);
+					txn.cancel().await?;
+					Ok::<_, anyhow::Error>(keys.is_empty())
+				}
+				.await
+				.map_err(Pass::pre_lease_failed)?;
+				if empty {
+					return Ok(Pass::done(TaskLeaseState::NotLeased));
+				}
+			}
 			// Create a new lease handler
 			let lh = self.lease_handler(TaskLeaseType::RpcSessionCleanup, *interval * 2, None)?;
 			// If we don't get the lease, another node is handling this task
@@ -7342,6 +7362,7 @@ impl Datastore {
 			Some(after) => queue.clone().resume_after(after, Direction::Forward),
 			None => queue.clone(),
 		};
+		let mut peeked = false;
 		// We continue without interruptions while there are keys and the lease
 		'compaction: loop {
 			Self::ensure_not_cancelled(&canceller)?;
@@ -7355,7 +7376,96 @@ impl Datastore {
 			// Attempt to acquire a lease for the IndexCompaction task
 			// If we don't get the lease, another node is handling this task
 			if let Some(lh) = lh {
+				let mut probe_found_owed = false;
+				// Avoid acquiring or renewing the cluster-wide lease when no
+				// drain state is carried, the queue is empty, and either no
+				// periodic sweep is due or the read-only catalog probe finds no
+				// stranded updates. Multi-page catalogs advance `cursor.drain.sweep`
+				// across slices within the `max_batches` budget without writing `/!tl`.
+				if !peeked
+					&& cursor.resume_at.is_none()
+					&& !cursor.lap_passed
+					&& cursor.drain.has_no_queue_state()
+					&& matches!(cursor.drain.sweep, DrainSweep::Unbegun | DrainSweep::Walking(_))
+				{
+					peeked = true;
+					let empty = async {
+						let txn = dbs.transaction(Read).await?;
+						let keys = catch!(txn, txn.keys(queue.clone(), 1, 0, None).await);
+						txn.cancel().await?;
+						Ok::<_, anyhow::Error>(keys.is_empty())
+					}
+					.await
+					.map_err(Pass::pre_lease_failed)?;
+					if empty {
+						Self::ensure_not_cancelled(&canceller).map_err(Pass::pre_lease_failed)?;
+						if matches!(cursor.drain.sweep, DrainSweep::Unbegun) {
+							let sweep_due = !dbs
+								.compaction_swept_at
+								.lock()
+								.is_some_and(|at| at.elapsed() < sweep_period);
+							if !sweep_due {
+								cursor = CompactionCursor::default();
+								pass = Pass::done(TaskLeaseState::NotLeased);
+								break 'compaction;
+							}
+							cursor.drain.sweep = DrainSweep::Walking(Box::default());
+						}
+						if let DrainSweep::Walking(walk) = &mut cursor.drain.sweep {
+							let no_passed = HashSet::new();
+							loop {
+								if max_batches.is_some_and(|max| read >= max) {
+									pass = Pass {
+										progress: Progress::More,
+										..Pass::done(TaskLeaseState::NotLeased)
+									};
+									break 'compaction;
+								}
+								Self::ensure_not_cancelled(&canceller)
+									.map_err(Pass::pre_lease_failed)?;
+								let walk_before = walk.clone();
+								match dbs.sweep_probe_page(walk, &canceller, &no_passed).await {
+									Ok(owed) if owed.is_empty() => {
+										read += 1;
+										if !walk.has_more() {
+											*dbs.compaction_swept_at.lock() = Some(Instant::now());
+											cursor = CompactionCursor::default();
+											pass = Pass::done(TaskLeaseState::NotLeased);
+											break 'compaction;
+										}
+									}
+									Ok(_) => {
+										// Stranded updates found on this page: rewind the
+										// walk to this page and acquire the lease so one
+										// node requeues and compacts them.
+										*walk = walk_before;
+										probe_found_owed = true;
+										break;
+									}
+									Err(e) => {
+										Self::ensure_not_cancelled(&canceller)
+											.map_err(Pass::pre_lease_failed)?;
+										warn!(
+											target: TARGET,
+											"Failed to sweep indexes for unmaterialised updates: {e}"
+										);
+										cursor = CompactionCursor::default();
+										pass = Pass::done(TaskLeaseState::NotLeased);
+										break 'compaction;
+									}
+								}
+							}
+						}
+					}
+				}
 				if !lh.has_lease().await? {
+					if probe_found_owed {
+						// Another node holds the compaction lease and is responsible
+						// for sweeping; back off for one sweep period rather than
+						// re-scanning the catalog on every tick.
+						*dbs.compaction_swept_at.lock() = Some(Instant::now());
+					}
+					cursor = CompactionCursor::default();
 					pass.lease = TaskLeaseState::Elsewhere;
 					break 'compaction;
 				}
@@ -7433,9 +7543,10 @@ impl Datastore {
 							cursor = CompactionCursor::default();
 							break 'compaction;
 						}
-						// The holder sweeps for itself; this node's drain stays
-						// where it stopped.
+						// Another node took the lease: drop this node's drain state
+						// so stale `passed` entries are not carried into a later drain.
 						Swept::LeaseLost => {
+							cursor = CompactionCursor::default();
 							pass.lease = TaskLeaseState::Elsewhere;
 							break 'compaction;
 						}
@@ -7474,9 +7585,10 @@ impl Datastore {
 				)
 				.await?
 				else {
-					// Another node holds the lease now. The batch's requests are
-					// its to act on, and this node's rotation stays where the
-					// batch began.
+					// Another node holds the lease now. Leave the batch's requests
+					// queued for it and clear this node's drain state so stale
+					// `passed` entries are not carried across a lease handoff.
+					cursor = CompactionCursor::default();
 					pass.lease = TaskLeaseState::Elsewhere;
 					break 'compaction;
 				};
@@ -7572,6 +7684,7 @@ impl Datastore {
 						break;
 					}
 					Swept::LeaseLost => {
+						cursor = CompactionCursor::default();
 						pass.lease = TaskLeaseState::Elsewhere;
 						break;
 					}
@@ -8124,6 +8237,34 @@ impl Datastore {
 		// The scan this pass continues, or `None` to begin one over the entries
 		// there are now, once the lease is confirmed held.
 		let mut scan = dbs.reclaim_cursor.lock().take();
+		if matches!(mode, ReclaimMode::Leased(_)) && scan.is_none() {
+			Self::ensure_not_cancelled(canceller).map_err(Pass::pre_lease_failed)?;
+			let empty = async {
+				let txn = dbs.transaction(Read).await?;
+				let keys = catch!(txn, txn.keys(queue.clone(), 1, 0, None).await);
+				txn.cancel().await?;
+				Ok::<_, anyhow::Error>(keys.is_empty())
+			}
+			.await
+			.map_err(Pass::pre_lease_failed)?;
+			if empty {
+				// Seeing an empty queue establishes that this node's sightings
+				// cover everything from this instant onward (there is nothing
+				// queued to have forgotten).
+				if dbs.reclaim_sightings_since.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+					let now_ms = dbs.wall_clock_ms().max(1);
+					dbs.reclaim_sightings_since.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+				}
+				dbs.reclaim_sightings.lock().clear();
+				return Ok(ReclaimPass {
+					iterations: 0,
+					errors: 0,
+					pass: Pass::done(TaskLeaseState::NotLeased),
+					next_due_ms: None,
+					incomplete: false,
+				});
+			}
+		}
 		// Batches this pass may still walk. Spent with entries still to walk,
 		// the pass keeps the scan for the next one and reports `More`.
 		let mut walk = RECLAIM_PASS_WALK_BATCHES;
@@ -9178,6 +9319,23 @@ impl Datastore {
 			}
 			// Without the lease, another node is draining the queue.
 			if let Some(lh) = lh {
+				if count_iteration == 0 {
+					let empty = async {
+						let txn = dbs.transaction(Read).await?;
+						let keys = catch!(txn, txn.keys(queue.clone(), 1, 0, None).await);
+						txn.cancel().await?;
+						Ok::<_, anyhow::Error>(keys.is_empty())
+					}
+					.await
+					.map_err(Pass::pre_lease_failed)?;
+					if empty {
+						resume_at = None;
+						progressed = false;
+						dbs.fold_cursor.lock().scans.clear();
+						pass = Pass::done(TaskLeaseState::NotLeased);
+						break 'fold;
+					}
+				}
 				if !lh.has_lease().await? {
 					pass.lease = TaskLeaseState::Elsewhere;
 					break 'fold;
@@ -10246,58 +10404,74 @@ impl Datastore {
 		canceller: &CancellationToken,
 		passed: &HashSet<IndexKeyBase>,
 	) -> Result<usize> {
-		let mut owed = Vec::new();
-		{
-			let txn = self.transaction(Read).await?;
-			let res: Result<()> = async {
-				for _ in 0..INDEX_COMPACTION_SWEEP_STEPS {
-					Self::ensure_not_cancelled(canceller)?;
-					let WalkedIndex {
-						ns,
-						db,
-						index: ix,
-						..
-					} = match walk.next(&txn).await? {
-						Some(Step::Reached(index)) => index,
-						Some(Step::Passed) => continue,
-						None => break,
-					};
-					if !ix.index.queues_compaction() {
-						continue;
-					}
-					let ikb = IndexKeyBase::new(ns, db, ix.table_name.clone(), ix.index_id);
-					if passed.contains(&ikb) {
-						continue;
-					}
-					// An index with a request queued — one a write queued, a
-					// pass requeued or a drain kept — is the queue's already.
-					let requested = IndexCompactionIxPrefix {
-						ns,
-						db,
-						tb: Cow::Borrowed(&ix.table_name),
-						ix: ix.index_id,
-					}
-					.range()?;
-					if !txn.keys(requested, 1, 0, None).await?.is_empty() {
-						continue;
-					}
-					if index_has_unmaterialised_updates(&txn, ns, db, &ix).await? {
-						owed.push(ikb);
-					}
-				}
-				Ok(())
-			}
-			.await;
-			let _ = txn.cancel().await;
-			res?;
-		}
-		walk.take_refused();
+		let owed = self.sweep_probe_page(walk, canceller, passed).await?;
 		let materialiser = self.materialiser()?;
 		for ikb in &owed {
 			Self::ensure_not_cancelled(canceller)?;
 			materialiser.requeue_index_compaction(ikb).await?;
 		}
 		Ok(owed.len())
+	}
+
+	/// Read-only probe behind [`Self::sweep_page`] and the pre-lease idle check in
+	/// [`Self::index_compaction_drain`]: advances `walk` by at most
+	/// [`INDEX_COMPACTION_SWEEP_STEPS`] steps and returns the queued-kind indexes
+	/// that hold unmaterialised updates with no compaction request queued.
+	async fn sweep_probe_page(
+		&self,
+		walk: &mut IndexWalk,
+		canceller: &CancellationToken,
+		passed: &HashSet<IndexKeyBase>,
+	) -> Result<Vec<IndexKeyBase>> {
+		let mut owed = Vec::new();
+		{
+			let txn = self.transaction(Read).await?;
+			catch!(
+				txn,
+				async {
+					for _ in 0..INDEX_COMPACTION_SWEEP_STEPS {
+						Self::ensure_not_cancelled(canceller)?;
+						let WalkedIndex {
+							ns,
+							db,
+							index: ix,
+							..
+						} = match walk.next(&txn).await? {
+							Some(Step::Reached(index)) => index,
+							Some(Step::Passed) => continue,
+							None => break,
+						};
+						if !ix.index.queues_compaction() {
+							continue;
+						}
+						let ikb = IndexKeyBase::new(ns, db, ix.table_name.clone(), ix.index_id);
+						if passed.contains(&ikb) {
+							continue;
+						}
+						// An index with a request queued (from a write, a requeuing
+						// pass, or a kept drain entry) is already in the queue.
+						let requested = IndexCompactionIxPrefix {
+							ns,
+							db,
+							tb: Cow::Borrowed(&ix.table_name),
+							ix: ix.index_id,
+						}
+						.range()?;
+						if !txn.keys(requested, 1, 0, None).await?.is_empty() {
+							continue;
+						}
+						if index_has_unmaterialised_updates(&txn, ns, db, &ix).await? {
+							owed.push(ikb);
+						}
+					}
+					Ok::<_, anyhow::Error>(())
+				}
+				.await
+			);
+			txn.cancel().await?;
+		}
+		walk.take_refused();
+		Ok(owed)
 	}
 
 	/// Forgets when the defined indexes were last swept, so the next empty
@@ -10772,6 +10946,18 @@ impl Datastore {
 		canceller: &CancellationToken,
 	) -> Result<Pass> {
 		trace!(target: TARGET, "Attempting event adoption");
+		Self::ensure_not_cancelled(canceller).map_err(Pass::pre_lease_failed)?;
+		if self.adoption_rotation.lock().is_none()
+			&& !self
+				.has_pending_event_adoption_work(canceller)
+				.await
+				.map_err(Pass::pre_lease_failed)?
+		{
+			self.event_laps
+				.lock()
+				.retain(|queue, _| *queue == EventQueue::Node(self.event_queue_node()));
+			return Ok(Pass::done(TaskLeaseState::NotLeased));
+		}
 		let lh =
 			self.lease_handler(TaskLeaseType::EventProcessing, interval * 2, Some(canceller))?;
 		if !lh.has_lease().await? {
@@ -10880,6 +11066,45 @@ impl Datastore {
 		};
 		*self.adoption_rotation.lock() = next;
 		Ok(sweep.pass)
+	}
+
+	/// Read-only pre-lease check for [`Self::event_processing_adopt`]: returns
+	/// `true` if the root event queue is non-empty, if any non-local node holds an
+	/// unowned per-node event queue within one [`EVENT_ADOPTION_PAGE_SIZE`] page of
+	/// [`NodeStatePrefix`], or if the scan hits that page bound.
+	async fn has_pending_event_adoption_work(&self, canceller: &CancellationToken) -> Result<bool> {
+		Self::ensure_not_cancelled(canceller)?;
+		let local = self.event_queue_node();
+		let root = EventQueuePrefix {}.range()?;
+		let mut window = NodeStatePrefix {}.raw_range()?;
+		let txn = self.transaction(Read).await?;
+		let has_work = catch!(
+			txn,
+			async {
+				if !txn.keys(root, 1, 0, None).await?.is_empty() {
+					return Ok::<_, anyhow::Error>(true);
+				}
+				let mut steps = EVENT_ADOPTION_PAGE_SIZE;
+				while steps > 0 {
+					Self::ensure_not_cancelled(canceller)?;
+					let Some(state) = self.next_node_state(&txn, &mut window).await? else {
+						return Ok(false);
+					};
+					if state.nd != local && state.queued {
+						if state.owned {
+							self.event_laps.lock().remove(&EventQueue::Node(state.nd));
+						} else {
+							return Ok(true);
+						}
+					}
+					steps -= 1;
+				}
+				Ok(true)
+			}
+			.await
+		);
+		txn.cancel().await?;
+		Ok(has_work)
 	}
 
 	/// Drains `queue` for the sweep. Returns why the sweep stops in it: the
@@ -22823,7 +23048,11 @@ pub(crate) mod test {
 		other.insert_node().await?;
 		let pass =
 			other.event_processing_adopt(Duration::from_secs(1), &CancellationToken::new()).await?;
-		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(
+			pass.lease,
+			TaskLeaseState::NotLeased,
+			"a live peer's owned queue needs no adoption lease"
+		);
 		assert_eq!(pass.items, 0, "a live node's queue is not adopted");
 		assert_eq!(logged_count(&ds, &session).await?, 0);
 		// The owner drains it.
@@ -23812,7 +24041,11 @@ pub(crate) mod test {
 		ds.update_node().await?;
 		let pass =
 			other.event_processing_adopt(Duration::from_secs(1), &CancellationToken::new()).await?;
-		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(
+			pass.lease,
+			TaskLeaseState::NotLeased,
+			"a live peer's owned queue needs no adoption lease"
+		);
 		assert_eq!(pass.items, 0, "a queue its live owner drains is not adopted");
 
 		// Heartbeating on the older release, it is nobody's.
@@ -26725,5 +26958,774 @@ pub(crate) mod test {
 		assert!(waiter.waiting(), "the waiter still waits");
 		assert_eq!(pool.free(), 1, "the place is free for the waiter");
 		Ok(())
+	}
+
+	/// Counts completed write transactions observed on a datastore.
+	#[derive(Default)]
+	struct WriteTxCounter(std::sync::atomic::AtomicU64);
+
+	impl WriteTxCounter {
+		fn reset(&self) {
+			self.0.store(0, std::sync::atomic::Ordering::SeqCst);
+		}
+
+		fn count(&self) -> u64 {
+			self.0.load(std::sync::atomic::Ordering::SeqCst)
+		}
+	}
+
+	impl ExecutionObserver for WriteTxCounter {
+		fn on_transaction_complete(&self, event: &crate::observe::TransactionEvent) {
+			if event.safe.write {
+				self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			}
+		}
+	}
+
+	async fn task_lease_exists(ds: &Datastore, task_id: TaskLeaseType) -> Result<bool> {
+		let txn = ds.transaction(Read).await?;
+		let lease = catch!(
+			txn,
+			txn.get_key(
+				&TaskLeaseKey {
+					task_id,
+				},
+				None,
+			)
+			.await
+		);
+		txn.cancel().await?;
+		Ok(lease.is_some())
+	}
+
+	/// On an idle datastore with empty work queues (including settled indexes
+	/// and active live queries), queue-driven leased background jobs perform
+	/// zero write transactions and leave no `/!tl` lease keys written.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn idle_queue_driven_jobs_commit_no_writes_and_take_no_leases() -> Result<()> {
+		let writes = Arc::new(WriteTxCounter::default());
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.with_observer(Arc::clone(&writes) as Arc<dyn ExecutionObserver>)
+			.build_with_path("memory")
+			.await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE TABLE t SCHEMALESS;
+			 DEFINE INDEX cx ON t COUNT;",
+		)
+		.await?;
+		// Settle the compaction request queued by DEFINE INDEX without taking a lease.
+		ds.run_index_compaction(INDEX_COMPACTION_SLICE_BATCHES, Duration::from_secs(60)).await?;
+		// Register a live query under a peer node so NodeStatePrefix is non-empty
+		// with no event queue, confirming EventAdoption still stays write-free.
+		let peer_id = Uuid::from_u128(42);
+		let lq_id = Uuid::now_v7();
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.set_key(
+				&NodeLiveQueryKey {
+					nd: peer_id,
+					lq: lq_id,
+				},
+				&crate::catalog::NodeLiveQuery {
+					ns: NamespaceId(1),
+					db: DatabaseId(1),
+					tb: TableName::from("t"),
+				},
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		writes.reset();
+
+		let interval = Duration::from_secs(5);
+		let canceller = CancellationToken::new();
+
+		// IndexCompaction: cover both a due periodic sweep and a subsequent throttled tick.
+		ds.expire_compaction_sweep();
+		for _ in 0..2 {
+			let pass =
+				Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone())
+					.await?;
+			assert_eq!(pass.progress, Progress::Done);
+			assert_eq!(pass.items, 0);
+			assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+		}
+
+		// GraphFold
+		let pass =
+			Datastore::graph_fold_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		// EventAdoption
+		let pass = ds.event_processing_adopt(interval, &canceller).await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		// TableMigration
+		let pass =
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		// ReclaimTombstones
+		let pass = Datastore::reclaim_tombstones_slice(
+			Arc::clone(&ds),
+			interval,
+			Duration::ZERO,
+			canceller.clone(),
+		)
+		.await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		// RpcSessionGc
+		let pass = ds.purge_expired_rpc_sessions(&interval).await?;
+		assert_eq!(pass.progress, Progress::Done);
+		assert_eq!(pass.items, 0);
+		assert_eq!(pass.lease, TaskLeaseState::NotLeased);
+
+		assert_eq!(writes.count(), 0, "idle queue-driven jobs must commit zero write transactions");
+		for task_id in [
+			TaskLeaseType::IndexCompaction,
+			TaskLeaseType::GraphFold,
+			TaskLeaseType::EventProcessing,
+			TaskLeaseType::TableMigration,
+			TaskLeaseType::ReclaimTombstones,
+			TaskLeaseType::RpcSessionCleanup,
+		] {
+			assert!(
+				!task_lease_exists(&ds, task_id).await?,
+				"idle pass must not write lease key for {task_id:?}"
+			);
+		}
+		Ok(())
+	}
+
+	/// As soon as work is queued for any optimized job, the next pass acquires
+	/// the lease and processes the work, then returns to zero-write idle passes
+	/// once the queue drains.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn queue_driven_jobs_acquire_lease_when_work_arrives_and_return_to_idle() -> Result<()> {
+		use crate::dbs::durable_session;
+		use crate::key::schema::SessionKey;
+		use crate::val::RecordIdKey;
+
+		let writes = Arc::new(WriteTxCounter::default());
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.with_observer(Arc::clone(&writes) as Arc<dyn ExecutionObserver>)
+			.build_with_path("memory")
+			.await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE TABLE t SCHEMAFULL;
+			 DEFINE FIELD f ON t TYPE int;
+			 DEFINE INDEX cx ON t COUNT;
+			 DEFINE TABLE person SCHEMALESS;
+			 DEFINE TABLE logged SCHEMALESS;
+			 DEFINE EVENT log ON person ASYNC THEN (CREATE logged SET who = $after.id);",
+		)
+		.await?;
+		let interval = Duration::from_secs(30);
+		let canceller = CancellationToken::new();
+
+		// 1. IndexCompaction: write queues a compaction request, pass acquires lease and drains.
+		execute_all(&ds, &session, "CREATE t:1 SET f = 1 RETURN NONE;").await?;
+		let pass =
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert!(pass.items > 0);
+		assert!(task_lease_exists(&ds, TaskLeaseType::IndexCompaction).await?);
+
+		// 2. GraphFold: queue an entry, pass acquires lease and drains.
+		{
+			let txn = ds.transaction(Write).await?;
+			let ns = txn.get_ns_by_name("test", None).await?.unwrap().namespace_id;
+			let db = txn.get_db_by_name("test", "test", None).await?.unwrap().database_id;
+			txn.set_key(
+				&GraphFoldKey {
+					ns,
+					db,
+					tb: Cow::Borrowed(&TableName::from("person")),
+					id: Cow::Owned(RecordIdKey::String("p1".into())),
+					dir: crate::expr::Dir::Out,
+					nid: ds.id(),
+					uid: Uuid::now_v7(),
+				},
+				&(),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		let pass =
+			Datastore::graph_fold_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(pass.items, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::GraphFold).await?);
+
+		// 3. EventAdoption: queue an event on an archived peer, pass acquires lease and adopts.
+		let departed = ds.fork_for_test_with_node_id(Uuid::from_u128(99));
+		departed.insert_node().await?;
+		execute_all(&departed, &session, "CREATE person:1 RETURN NONE;").await?;
+		archive_node(&departed, departed.id()).await?;
+		let pass = ds.event_processing_adopt(interval, &canceller).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(pass.items, 1);
+		assert_eq!(logged_count(&ds, &session).await?, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::EventProcessing).await?);
+
+		// 4. TableMigration: queue a migration, pass acquires lease and finishes.
+		execute_all(
+			&ds,
+			&session,
+			"ALTER FIELD f ON t MIGRATE EXISTING ROWS AS dbl USING $value * 2 FALLBACK 0;",
+		)
+		.await?;
+		let pass =
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(pass.items, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::TableMigration).await?);
+
+		// 5. ReclaimTombstones: drop an extra database, pass acquires lease and retires it.
+		execute_all(&ds, &session, "DEFINE DATABASE doomed; REMOVE DATABASE doomed;").await?;
+		let pass = Datastore::reclaim_tombstones_slice(
+			Arc::clone(&ds),
+			interval,
+			Duration::ZERO,
+			canceller.clone(),
+		)
+		.await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert!(task_lease_exists(&ds, TaskLeaseType::ReclaimTombstones).await?);
+
+		// 6. RpcSessionGc: insert an expired session, pass acquires lease and purges it.
+		let sid = Uuid::now_v7();
+		let mut rpc_session = Session::owner().with_ns("test").with_db("test");
+		rpc_session.id = Some(sid);
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.set_key(
+				&SessionKey {
+					id: sid,
+				},
+				&durable_session(&rpc_session, 1),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		let pass = ds.purge_expired_rpc_sessions(&interval).await?;
+		assert_eq!(pass.lease, TaskLeaseState::Held);
+		assert_eq!(pass.items, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::RpcSessionCleanup).await?);
+
+		// Once all queues are drained, another tick of every job commits zero writes.
+		writes.reset();
+		assert_eq!(
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone())
+				.await?
+				.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			Datastore::graph_fold_slice(Arc::clone(&ds), interval, canceller.clone()).await?.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			ds.event_processing_adopt(interval, &canceller).await?.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone())
+				.await?
+				.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			Datastore::reclaim_tombstones_slice(
+				Arc::clone(&ds),
+				interval,
+				Duration::ZERO,
+				canceller.clone(),
+			)
+			.await?
+			.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(
+			ds.purge_expired_rpc_sessions(&interval).await?.lease,
+			TaskLeaseState::NotLeased
+		);
+		assert_eq!(writes.count(), 0, "drained jobs must return to zero-write idle passes");
+		Ok(())
+	}
+
+	/// When work is queued and another node holds the job's lease, each
+	/// optimized job still reports `TaskLeaseState::Elsewhere` and leaves the
+	/// work untouched for the lease holder.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn queue_driven_jobs_respect_lease_contention_when_work_is_present() -> Result<()> {
+		use crate::dbs::durable_session;
+		use crate::key::schema::SessionKey;
+		use crate::val::RecordIdKey;
+
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.build_with_path("memory")
+			.await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE TABLE t SCHEMAFULL;
+			 DEFINE FIELD f ON t TYPE int;
+			 DEFINE INDEX cx ON t COUNT;
+			 DEFINE TABLE person SCHEMALESS;
+			 DEFINE TABLE logged SCHEMALESS;
+			 DEFINE EVENT log ON person ASYNC THEN (CREATE logged SET who = $after.id);
+			 CREATE t:1 SET f = 1 RETURN NONE;
+			 ALTER FIELD f ON t MIGRATE EXISTING ROWS AS dbl USING $value * 2 FALLBACK 0;
+			 DEFINE DATABASE doomed; REMOVE DATABASE doomed;",
+		)
+		.await?;
+		// Queue graph fold, departed-node event, and expired RPC session.
+		let sid = Uuid::now_v7();
+		let mut rpc_session = Session::owner().with_ns("test").with_db("test");
+		rpc_session.id = Some(sid);
+		{
+			let txn = ds.transaction(Write).await?;
+			let ns = txn.get_ns_by_name("test", None).await?.unwrap().namespace_id;
+			let db = txn.get_db_by_name("test", "test", None).await?.unwrap().database_id;
+			txn.set_key(
+				&GraphFoldKey {
+					ns,
+					db,
+					tb: Cow::Borrowed(&TableName::from("person")),
+					id: Cow::Owned(RecordIdKey::String("p1".into())),
+					dir: crate::expr::Dir::Out,
+					nid: ds.id(),
+					uid: Uuid::now_v7(),
+				},
+				&(),
+			)
+			.await?;
+			txn.set_key(
+				&SessionKey {
+					id: sid,
+				},
+				&durable_session(&rpc_session, 1),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		let departed = ds.fork_for_test_with_node_id(Uuid::from_u128(99));
+		departed.insert_node().await?;
+		execute_all(&departed, &session, "CREATE person:1 RETURN NONE;").await?;
+		archive_node(&departed, departed.id()).await?;
+
+		// Another node holds every job's lease.
+		let other = ds.fork_for_test_with_node_id(Uuid::from_u128(77));
+		let interval = Duration::from_secs(30);
+		for task_id in [
+			TaskLeaseType::IndexCompaction,
+			TaskLeaseType::GraphFold,
+			TaskLeaseType::EventProcessing,
+			TaskLeaseType::TableMigration,
+			TaskLeaseType::ReclaimTombstones,
+			TaskLeaseType::RpcSessionCleanup,
+		] {
+			let lh = other.lease_handler(task_id, interval * 2, None)?;
+			assert!(lh.has_lease().await?, "other node acquires {task_id:?}");
+		}
+
+		let canceller = CancellationToken::new();
+		assert_eq!(
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone())
+				.await?
+				.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			Datastore::graph_fold_slice(Arc::clone(&ds), interval, canceller.clone()).await?.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			ds.event_processing_adopt(interval, &canceller).await?.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone())
+				.await?
+				.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			Datastore::reclaim_tombstones_slice(
+				Arc::clone(&ds),
+				interval,
+				Duration::ZERO,
+				canceller.clone(),
+			)
+			.await?
+			.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(
+			ds.purge_expired_rpc_sessions(&interval).await?.lease,
+			TaskLeaseState::Elsewhere
+		);
+		assert_eq!(logged_count(&ds, &session).await?, 0, "work must be left to the lease holder");
+		Ok(())
+	}
+
+	/// A node that compacts an index and then loses its lease mid-drain must
+	/// not carry that index in `cursor.drain.passed` into a later empty-queue
+	/// sweep: stranded updates on that index must still be detected, requeued,
+	/// and compacted.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn index_compaction_after_lease_loss_does_not_skip_previously_passed_index() -> Result<()>
+	{
+		let (ds, session) = new_index_compaction_test_ds().await?;
+		// Shared-store mode keeps the drain looping after batch 1 instead of
+		// ending on `whole_queue`.
+		ds.triggers.assume_shared_store();
+		execute_all(&ds, &session, FULLTEXT_COMPACTION_SQL).await?;
+		let ft = index_key_base(&ds, "doc", "ft_idx").await?;
+		let node_id = ds.id();
+
+		// Once batch 1 compacts `ft_idx` and clears its `/!ic` entries, a peer
+		// takes the compaction lease before the next loop iteration.
+		let hook_ds = Arc::clone(&ds);
+		COMPACTION_BATCH_HOOKS.lock().unwrap().insert(
+			(node_id, BatchStage::Cleared),
+			Box::new(move || {
+				Box::pin(async move {
+					let lease = crate::catalog::TaskLease {
+						owner: Uuid::from_u128(2),
+						expiration: chrono::Utc::now() + chrono::Duration::seconds(120),
+					};
+					let key = TaskLeaseKey {
+						task_id: TaskLeaseType::IndexCompaction,
+					};
+					let txn = hook_ds.transaction(Write).await.expect("a write transaction");
+					txn.set_key(&key, &lease).await.expect("planting the lease");
+					txn.commit().await.expect("committing the lease");
+				})
+			}),
+		);
+
+		let (batches, errors, first) = Datastore::index_compaction_bounded(
+			Arc::clone(&ds),
+			Duration::from_secs(60),
+			CancellationToken::new(),
+			Some(INDEX_COMPACTION_SLICE_BATCHES),
+		)
+		.await?;
+		assert!(take_compaction_batch_hook(node_id, BatchStage::Cleared).is_none());
+		assert_eq!((batches, errors), (1, 0));
+		assert_eq!(first.lease, TaskLeaseState::Elsewhere);
+		assert!(
+			ds.compaction_cursor.lock().drain.passed.is_empty(),
+			"losing the lease must clear carried passed state"
+		);
+
+		// Clear the peer's lease, strand a residual on `ft_idx` with empty `/!ic`,
+		// and expire the sweep throttle.
+		let residual = crate::key::schema::TermDocsResidualKey {
+			ns: ft.ns(),
+			db: ft.db(),
+			tb: Cow::Borrowed(ft.table()),
+			ix: ft.index(),
+			term: Cow::Borrowed("omega"),
+		};
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.del_key(&TaskLeaseKey {
+				task_id: TaskLeaseType::IndexCompaction,
+			})
+			.await?;
+			txn.set_key(
+				&residual,
+				&surrealdb_datastore::values::fulltext::TermDocsResidual::new([(9, 1)]),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		assert_eq!(index_compaction_queue_len(&ds, &ft).await?, 0);
+		ds.expire_compaction_sweep();
+
+		// The next pass must detect the stranded residual on `ft_idx`, acquire
+		// the lease, requeue it, and fold it.
+		let second = Datastore::index_compaction_slice(
+			Arc::clone(&ds),
+			Duration::from_secs(60),
+			CancellationToken::new(),
+		)
+		.await?;
+		assert_eq!(second.lease, TaskLeaseState::Held);
+		let txn = ds.transaction(Read).await?;
+		let left = catch!(txn, txn.get_key(&residual, None).await);
+		txn.cancel().await?;
+		assert!(left.is_none(), "the stranded residual on ft_idx must be detected and folded");
+		Ok(())
+	}
+
+	/// A multi-page catalog (> `INDEX_COMPACTION_SWEEP_STEPS` steps) with an
+	/// empty compaction queue completes its read-only sweep across slices with
+	/// zero write transactions and no `/!tl` lease, throttles subsequent ticks,
+	/// and backs off on non-holders when another node holds the lease.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn index_compaction_multi_page_catalog_sweeps_without_writes_and_backs_off_on_contention()
+	-> Result<()> {
+		#[derive(Default)]
+		struct MultiPageObserver {
+			writes: std::sync::atomic::AtomicU64,
+			scans: std::sync::atomic::AtomicU32,
+		}
+
+		impl ExecutionObserver for MultiPageObserver {
+			fn on_transaction_complete(&self, event: &crate::observe::TransactionEvent) {
+				if event.safe.write {
+					self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				}
+				self.scans
+					.fetch_add(event.safe.metrics.ops_scan, std::sync::atomic::Ordering::SeqCst);
+			}
+		}
+
+		let observer = Arc::new(MultiPageObserver::default());
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.with_observer(Arc::clone(&observer) as Arc<dyn ExecutionObserver>)
+			.build_with_path("memory")
+			.await?;
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(&ds, &session, "DEFINE NAMESPACE test; DEFINE DATABASE test;").await?;
+		execute_all(&ds, &session, FULLTEXT_COMPACTION_SQL).await?;
+		let mut sql = String::new();
+		for n in 0..(INDEX_COMPACTION_SWEEP_STEPS + 10) {
+			sql.push_str(&format!("DEFINE TABLE t{n:04}; "));
+		}
+		execute_all(&ds, &session, &sql).await?;
+		let ft = index_key_base(&ds, "doc", "ft_idx").await?;
+		// Settle the initial index build unleased so `/!ic` is empty and `/!tl` is unwritten.
+		ds.run_index_compaction(INDEX_COMPACTION_SLICE_BATCHES, Duration::from_secs(60)).await?;
+		assert_eq!(compaction_queue_len(&ds).await?, 0);
+		assert!(!task_lease_exists(&ds, TaskLeaseType::IndexCompaction).await?);
+
+		let interval = Duration::from_secs(60);
+		let canceller = CancellationToken::new();
+		ds.expire_compaction_sweep();
+		observer.writes.store(0, std::sync::atomic::Ordering::SeqCst);
+
+		// Slice 1: budget of 1 page stops mid-catalog with Progress::More and NotLeased.
+		let (_, _, first) = Datastore::index_compaction_bounded(
+			Arc::clone(&ds),
+			interval,
+			canceller.clone(),
+			Some(1),
+		)
+		.await?;
+		assert_eq!(first.progress, Progress::More);
+		assert_eq!(first.lease, TaskLeaseState::NotLeased);
+		assert_eq!(observer.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+		assert!(!task_lease_exists(&ds, TaskLeaseType::IndexCompaction).await?);
+
+		// Slice 2: resumes and completes the multi-page sweep with zero writes.
+		let (_, _, second) = Datastore::index_compaction_bounded(
+			Arc::clone(&ds),
+			interval,
+			canceller.clone(),
+			Some(INDEX_COMPACTION_SLICE_BATCHES),
+		)
+		.await?;
+		assert_eq!(second.progress, Progress::Done);
+		assert_eq!(second.lease, TaskLeaseState::NotLeased);
+		assert_eq!(observer.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+		assert!(!task_lease_exists(&ds, TaskLeaseType::IndexCompaction).await?);
+		assert!(ds.compaction_swept_at.lock().is_some(), "completed sweep must be throttled");
+
+		// Slice 3: subsequent tick within sweep_period performs only the `/!ic` peek (no catalog
+		// sweep).
+		observer.scans.store(0, std::sync::atomic::Ordering::SeqCst);
+		let third =
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(third.progress, Progress::Done);
+		assert_eq!(third.lease, TaskLeaseState::NotLeased);
+		assert_eq!(observer.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+		assert_eq!(
+			observer.scans.load(std::sync::atomic::Ordering::SeqCst),
+			1,
+			"throttled idle tick must only peek /!ic"
+		);
+
+		// Part B: when stranded work exists and another node holds the lease,
+		// the non-holder reports Elsewhere and backs off for sweep_period.
+		let residual = crate::key::schema::TermDocsResidualKey {
+			ns: ft.ns(),
+			db: ft.db(),
+			tb: Cow::Borrowed(ft.table()),
+			ix: ft.index(),
+			term: Cow::Borrowed("phi"),
+		};
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.set_key(
+				&residual,
+				&surrealdb_datastore::values::fulltext::TermDocsResidual::new([(11, 1)]),
+			)
+			.await?;
+			txn.commit().await?;
+		}
+		let peer = ds.fork_for_test_with_node_id(Uuid::from_u128(88));
+		assert!(
+			peer.lease_handler(TaskLeaseType::IndexCompaction, interval * 2, None)?
+				.has_lease()
+				.await?
+		);
+		ds.expire_compaction_sweep();
+
+		let contended =
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(contended.lease, TaskLeaseState::Elsewhere);
+		assert!(
+			ds.compaction_swept_at.lock().is_some(),
+			"non-holder must back off for sweep_period after seeing lease held elsewhere"
+		);
+
+		observer.scans.store(0, std::sync::atomic::Ordering::SeqCst);
+		let backed_off =
+			Datastore::index_compaction_slice(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(backed_off.lease, TaskLeaseState::NotLeased);
+		assert_eq!(
+			observer.scans.load(std::sync::atomic::Ordering::SeqCst),
+			1,
+			"backed-off non-holder must not rescan the catalog on the next tick"
+		);
+		Ok(())
+	}
+
+	/// On a multi-writer store, finished verification states stay in `/!tm` for
+	/// `INFO FOR TABLE`. `table_migration_pass` must still skip taking `/!tl`
+	/// when every stored `/!tm` entry has `!has_work() && !held()`, and must
+	/// acquire the lease as soon as a table gains pending work or a hold.
+	#[cfg(not(target_family = "wasm"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn table_migration_skips_lease_when_only_finished_states_remain_in_tm() -> Result<()> {
+		use crate::key::schema::TableMigrationPrefix;
+
+		let writes = Arc::new(WriteTxCounter::default());
+		let ds = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.without_maintenance_tasks()
+			.with_observer(Arc::clone(&writes) as Arc<dyn ExecutionObserver>)
+			.build_with_path("memory")
+			.await?;
+		// Multi-writer mode retains finished verification entries in `/!tm`.
+		ds.triggers.assume_shared_store();
+		let session = Session::owner().with_ns("test").with_db("test");
+		execute_all(
+			&ds,
+			&session,
+			"DEFINE NAMESPACE test; DEFINE DATABASE test;
+			 DEFINE TABLE t SCHEMALESS;
+			 DEFINE FIELD f ON t TYPE int;
+			 CREATE t:1 SET f = 1 RETURN NONE;
+			 ALTER TABLE t SCHEMAFULL;",
+		)
+		.await?;
+		let interval = Duration::from_secs(30);
+		let canceller = CancellationToken::new();
+
+		// Drain the verification lap so `/!tm` holds a finished entry with no pending work.
+		loop {
+			let pass =
+				Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone())
+					.await?;
+			if pass.progress == Progress::Done {
+				break;
+			}
+		}
+		{
+			let txn = ds.transaction(Read).await?;
+			let stored =
+				catch!(txn, txn.scan(TableMigrationPrefix {}.range()?, 100, 0, None).await);
+			txn.cancel().await?;
+			assert!(!stored.is_empty(), "multi-writer store must retain finished /!tm state");
+			for (_, state) in &stored {
+				assert!(!state.has_work() && !state.held(), "state must be finished: {state:?}");
+			}
+		}
+		// Remove the old lease and confirm subsequent ticks commit zero writes.
+		{
+			let txn = ds.transaction(Write).await?;
+			txn.del_key(&TaskLeaseKey {
+				task_id: TaskLeaseType::TableMigration,
+			})
+			.await?;
+			txn.commit().await?;
+		}
+		writes.reset();
+
+		let idle =
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(idle.progress, Progress::Done);
+		assert_eq!(idle.items, 0);
+		assert_eq!(idle.lease, TaskLeaseState::NotLeased);
+		assert_eq!(
+			writes.count(),
+			0,
+			"retained finished /!tm entries must not trigger lease writes"
+		);
+		assert!(!task_lease_exists(&ds, TaskLeaseType::TableMigration).await?);
+
+		// Once new work is queued, the very next pass acquires the lease and runs.
+		execute_all(
+			&ds,
+			&session,
+			"ALTER FIELD f ON t MIGRATE EXISTING ROWS AS inc USING $value + 1 FALLBACK 0;",
+		)
+		.await?;
+		let active =
+			Datastore::table_migration_pass(Arc::clone(&ds), interval, canceller.clone()).await?;
+		assert_eq!(active.lease, TaskLeaseState::Held);
+		assert_eq!(active.items, 1);
+		assert!(task_lease_exists(&ds, TaskLeaseType::TableMigration).await?);
+		Ok(())
+	}
+
+	/// An error raised during a pre-lease peek is wrapped under
+	/// `TaskLeaseState::Unknown` so task metrics do not attribute it to the
+	/// lease holder.
+	#[test]
+	fn pre_lease_peek_failure_is_attributed_to_unknown_lease_standing() {
+		let err = Pass::pre_lease_failed(anyhow::anyhow!("transient storage error"));
+		let PassFailure(pass) = err.downcast_ref::<PassFailure>().expect("pass context attached");
+		assert_eq!(pass.lease, TaskLeaseState::Unknown);
+		assert_eq!(pass.progress, Progress::More);
+		assert_eq!(pass.items, 0);
 	}
 }
