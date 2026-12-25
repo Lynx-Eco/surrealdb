@@ -139,6 +139,14 @@ pub async fn run(
 			res.catch(&ctx).map_err(Error::from)
 		})
 		.await;
+	// The engine cancels the closure when a queued job fails, because that job may
+	// have been the one that settles the promise the closure is awaiting. The script
+	// has no result in that case, so the call fails.
+	let out = out.unwrap_or_else(|e| {
+		Err(Error::from(crate::exec::Error::InvalidScript {
+			message: format!("An exception occurred: {e}"),
+		}))
+	});
 	context.expect_not_done(None).await?;
 	#[cfg(feature = "http")]
 	if out.is_ok() && *script_timed_out.lock().unwrap_or_else(|e| e.into_inner()) {

@@ -795,6 +795,12 @@ fn every_auth_variant() -> Vec<(&'static str, AuthError)> {
 		("AccessRecordNoSignin", AuthError::AccessRecordNoSignin),
 		("AccessBearerMissingKey", AuthError::AccessBearerMissingKey),
 		("AccessGrantBearerInvalid", AuthError::AccessGrantBearerInvalid),
+		(
+			"StorageUnavailable",
+			AuthError::StorageUnavailable {
+				retryable: true,
+			},
+		),
 	]
 }
 
@@ -1976,4 +1982,14 @@ fn engine_failure_messages_keep_their_starts() {
 			error.message(),
 		);
 	}
+}
+
+#[test]
+fn non_retryable_auth_storage_unavailable_maps_to_internal() {
+	let mapped = AuthError::StorageUnavailable {
+		retryable: false,
+	}
+	.to_types_error();
+	assert!(mapped.is_internal(), "{mapped:?}");
+	assert_eq!(mapped.message(), "The storage engine is temporarily unavailable");
 }

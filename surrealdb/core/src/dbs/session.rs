@@ -809,57 +809,475 @@ impl Session {
 	}
 }
 
-/// The identity a session is acting as, captured so a change can be detected.
+/// Sorted, deduplicated roles held by `auth`, independent of grant order.
+pub fn canonical_roles(auth: &Auth) -> Vec<Role> {
+	let mut roles = auth.actor().roles().to_vec();
+	roles.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+	roles.dedup();
+	roles
+}
+
+/// Collision-resistant digest of `$token` claims with volatile per-issuance
+/// JWT timestamp and nonce fields stripped.
 ///
-/// SECURITY: LIVE queries capture the session's auth principal at registration
-/// time. When an auth-lifecycle operation changes the principal on the same
-/// connection, those captured snapshots would continue to dispatch
-/// notifications under the prior context, bypassing the access controls that
-/// should now apply (GHSA-2xrp-m9c6-75rj). Callers snapshot the principal
-/// before the operation and tear LIVE subscriptions down when it changes.
-/// Token refresh against the same identity leaves the principal unchanged and
-/// preserves the subscriptions.
+/// When `is_record` is `true` (`Level::Record`), top-level `"ID"` / `"id"`
+/// claims are also skipped because `DEFINE ACCESS ... TYPE RECORD ...
+/// AUTHENTICATE` keeps the pre-`AUTHENTICATE` record id in the initial access
+/// token's `"ID"` claim while substituting `$auth` on the session, and the
+/// first `Refresh` mints `"ID"` with the post-`AUTHENTICATE` record id while
+/// `session.au.id()` remains unchanged. Non-record (`TYPE JWT`) principals
+/// hash `"ID"` / `"id"` normally.
+pub fn token_claims_digest(tk: Option<&PublicValue>, is_record: bool) -> Option<[u8; 32]> {
+	use sha2::{Digest, Sha256};
+
+	const VOLATILE_JWT_CLAIMS: &[&str] =
+		&["iat", "nbf", "exp", "jti", "uti", "aio", "rh", "at_hash", "c_hash", "nonce"];
+
+	fn ordered_value_digest(value: &PublicValue) -> PayloadDigest {
+		let mut hasher = Sha256::new();
+		match value {
+			PublicValue::Array(items) => {
+				hasher.update([b'A']);
+				hasher.update((items.len() as u64).to_be_bytes());
+				for item in items.iter() {
+					hasher.update(ordered_value_digest(item));
+				}
+			}
+			PublicValue::Set(items) => {
+				hasher.update([b'S']);
+				hasher.update((items.len() as u64).to_be_bytes());
+				let mut digests: Vec<PayloadDigest> =
+					items.iter().map(ordered_value_digest).collect();
+				digests.sort_unstable();
+				for digest in digests {
+					hasher.update(digest);
+				}
+			}
+			PublicValue::Object(fields) => {
+				hasher.update([b'O']);
+				hasher.update((fields.len() as u64).to_be_bytes());
+				for (key, field) in fields.iter() {
+					hasher.update((key.len() as u64).to_be_bytes());
+					hasher.update(key.as_bytes());
+					hasher.update(ordered_value_digest(field));
+				}
+			}
+			scalar @ (PublicValue::None
+			| PublicValue::Null
+			| PublicValue::Bool(_)
+			| PublicValue::Number(_)
+			| PublicValue::String(_)
+			| PublicValue::Bytes(_)
+			| PublicValue::Duration(_)
+			| PublicValue::Datetime(_)
+			| PublicValue::Date(_)
+			| PublicValue::Time(_)
+			| PublicValue::Timestamp(_)
+			| PublicValue::Interval(_)
+			| PublicValue::Uuid(_)
+			| PublicValue::Geometry(_)
+			| PublicValue::Table(_)
+			| PublicValue::RecordId(_)
+			| PublicValue::File(_)
+			| PublicValue::Range(_)
+			| PublicValue::Regex(_)) => {
+				hasher.update([b'V']);
+				let rendered = scalar.to_sql();
+				hasher.update((rendered.len() as u64).to_be_bytes());
+				hasher.update(rendered.as_bytes());
+			}
+		}
+		hasher.finalize().into()
+	}
+
+	let value = tk?;
+	if let PublicValue::Object(fields) = value {
+		let skip_claim = |key: &str| {
+			VOLATILE_JWT_CLAIMS.contains(&key) || (is_record && matches!(key, "ID" | "id"))
+		};
+		let mut hasher = Sha256::new();
+		hasher.update([b'T']);
+		let kept = fields.iter().filter(|(key, _)| !skip_claim(key.as_str())).count();
+		hasher.update((kept as u64).to_be_bytes());
+		for (key, field) in fields.iter() {
+			if skip_claim(key.as_str()) {
+				continue;
+			}
+			hasher.update((key.len() as u64).to_be_bytes());
+			hasher.update(key.as_bytes());
+			hasher.update(ordered_value_digest(field));
+		}
+		Some(hasher.finalize().into())
+	} else {
+		Some(ordered_value_digest(value))
+	}
+}
+
+/// Whether `method` skips [`reverify_catalog_user`] so pure session teardown,
+/// cancellation, and health/version probes remain operable during a transient
+/// KVS outage without permitting query execution or transaction commit.
+pub fn method_skips_catalog_reverify(method: surrealdb_rpc::Method) -> bool {
+	use surrealdb_rpc::Method;
+	matches!(
+		method,
+		Method::Detach
+			| Method::Invalidate
+			| Method::Reset
+			| Method::Cancel
+			| Method::QueryCancel
+			| Method::Ping
+			| Method::Version
+	)
+}
+
+/// Whether `method` may execute on a session whose authentication has expired
+/// or been revoked, allowing the caller to cancel in-flight work,
+/// re-authenticate, refresh, or tear the session down.
+pub fn method_allows_expired_session(method: surrealdb_rpc::Method) -> bool {
+	use surrealdb_rpc::Method;
+	matches!(
+		method,
+		Method::Ping
+			| Method::Version
+			| Method::Attach
+			| Method::Detach
+			| Method::Reset
+			| Method::Invalidate
+			| Method::Signin
+			| Method::Signup
+			| Method::Authenticate
+			| Method::Refresh
+			| Method::Revoke
+			| Method::Cancel
+			| Method::QueryCancel
+	)
+}
+
+/// Reconciles `current_exp` with an inbound transport credential's `incoming_exp`
+/// without turning per-request verification into a sliding session window.
+///
+/// Adopts `incoming_exp` when the presented token or access method rotated
+/// (`incoming_tk != current_tk || incoming_ac != current_ac`), or when
+/// `incoming_exp` tightens expiration (`incoming_exp < current_exp` or adds a
+/// bound where none existed). Otherwise preserves `current_exp`.
+pub fn reconciled_session_exp(
+	current_tk: Option<&PublicValue>,
+	current_ac: Option<&str>,
+	current_exp: Option<i64>,
+	incoming_tk: Option<&PublicValue>,
+	incoming_ac: Option<&str>,
+	incoming_exp: Option<i64>,
+) -> Option<i64> {
+	if incoming_tk != current_tk || incoming_ac != current_ac {
+		return incoming_exp;
+	}
+	match (current_exp, incoming_exp) {
+		(Some(cur), Some(inc)) if inc < cur => Some(inc),
+		(None, Some(inc)) => Some(inc),
+		(cur, _) => cur,
+	}
+}
+
+/// Clears all authentication-bound fields on `session` while preserving
+/// selected namespace/database, variables, and connection metadata.
+pub fn clear_session_auth(session: &mut Session) {
+	session.au = Arc::default();
+	session.ac = None;
+	session.tk = None;
+	session.rd = None;
+	session.data = None;
+	session.exp = None;
+}
+
+/// Outcome of re-verifying a catalog `DEFINE USER` or `BEARER` grant session
+/// against storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogUserCheck {
+	/// Session is anonymous, a stateless `DEFINE ACCESS` principal with no
+	/// catalog grant, a direct record principal, or an internal `system_auth`
+	/// fixture with no issued token.
+	NotCatalogUser,
+	/// Principal (and any backing `BEARER` grant) remains active in the catalog.
+	Active(Auth),
+	/// Principal or its backing `BEARER` grant has been revoked, expired, or removed.
+	Removed,
+}
+
+/// Re-verifies a session authenticated as a catalog `DEFINE USER` (`ac.is_none()`)
+/// or a `DEFINE ACCESS ... TYPE BEARER` grant (`ac.is_some()` with a `"GR"` claim
+/// in `tk`) against storage, sanitizing transient storage failures via
+/// [`crate::iam::sanitize_storage_error`].
+#[cfg_attr(
+	feature = "observability",
+	tracing::instrument(level = "trace", target = "surrealdb::core::dbs", skip_all)
+)]
+pub async fn reverify_catalog_user(
+	kvs: &crate::kvs::Datastore,
+	au: &Auth,
+	ac: Option<&str>,
+	tk: Option<&PublicValue>,
+) -> std::result::Result<CatalogUserCheck, surrealdb_types::Error> {
+	use crate::catalog::providers::{
+		AuthorisationProvider, DatabaseProvider, NamespaceProvider, UserProvider,
+	};
+	use crate::catalog::{AccessType, Subject};
+	use crate::iam::Actor;
+	use crate::kvs::TransactionType;
+	use crate::rpc::types_error_from_anyhow;
+
+	let map_storage_err =
+		|err: anyhow::Error| types_error_from_anyhow(crate::iam::sanitize_storage_error(kvs, err));
+
+	if let Some(ac_name) = ac {
+		let grant_id = if let Some(PublicValue::Object(fields)) = tk {
+			fields.get("GR").and_then(|val| {
+				if let PublicValue::String(s) = val {
+					Some(s.as_str())
+				} else {
+					None
+				}
+			})
+		} else {
+			None
+		};
+		let Some(grant_id) = grant_id else {
+			return Ok(CatalogUserCheck::NotCatalogUser);
+		};
+		if au.is_anon() {
+			return Ok(CatalogUserCheck::NotCatalogUser);
+		}
+
+		let level = au.level().clone();
+		let tx = kvs.transaction(TransactionType::Read).await.map_err(map_storage_err)?;
+		let outcome: anyhow::Result<CatalogUserCheck> = async {
+			match &level {
+				Level::Root => {
+					let Some(ac_def) = tx.get_root_access(ac_name, None).await? else {
+						return Ok(CatalogUserCheck::Removed);
+					};
+					if !matches!(ac_def.access_type, AccessType::Bearer(_)) {
+						return Ok(CatalogUserCheck::NotCatalogUser);
+					}
+					let Some(grant) = tx.get_root_access_grant(ac_name, grant_id, None).await?
+					else {
+						return Ok(CatalogUserCheck::Removed);
+					};
+					if crate::iam::signin::require_active_grant(&grant).is_err()
+						|| grant.subject.id() != au.id()
+					{
+						return Ok(CatalogUserCheck::Removed);
+					}
+					match &grant.subject {
+						Subject::Record(_) => Ok(CatalogUserCheck::Active(au.clone())),
+						Subject::User(name) => {
+							let Some(user_def) = tx.get_root_user(name, None).await? else {
+								return Ok(CatalogUserCheck::Removed);
+							};
+							let actor = Actor::from_role_names(
+								name.clone(),
+								&user_def.roles,
+								level.clone(),
+							)?;
+							Ok(CatalogUserCheck::Active(Auth::new(actor)))
+						}
+					}
+				}
+				Level::Namespace(ns) => {
+					let Some(ns_def) = tx.get_ns_by_name(ns, None).await? else {
+						return Ok(CatalogUserCheck::Removed);
+					};
+					let Some(ac_def) = tx.get_ns_access(ns_def.namespace_id, ac_name, None).await?
+					else {
+						return Ok(CatalogUserCheck::Removed);
+					};
+					if !matches!(ac_def.access_type, AccessType::Bearer(_)) {
+						return Ok(CatalogUserCheck::NotCatalogUser);
+					}
+					let Some(grant) = tx
+						.get_ns_access_grant(ns_def.namespace_id, ac_name, grant_id, None)
+						.await?
+					else {
+						return Ok(CatalogUserCheck::Removed);
+					};
+					if crate::iam::signin::require_active_grant(&grant).is_err()
+						|| grant.subject.id() != au.id()
+					{
+						return Ok(CatalogUserCheck::Removed);
+					}
+					match &grant.subject {
+						Subject::Record(_) => Ok(CatalogUserCheck::Active(au.clone())),
+						Subject::User(name) => {
+							let Some(user_def) =
+								tx.get_ns_user(ns_def.namespace_id, name, None).await?
+							else {
+								return Ok(CatalogUserCheck::Removed);
+							};
+							let actor = Actor::from_role_names(
+								name.clone(),
+								&user_def.roles,
+								level.clone(),
+							)?;
+							Ok(CatalogUserCheck::Active(Auth::new(actor)))
+						}
+					}
+				}
+				Level::Database(ns, db) | Level::Record(ns, db, _) => {
+					let Some(db_def) = tx.get_db_by_name(ns, db, None).await? else {
+						return Ok(CatalogUserCheck::Removed);
+					};
+					let Some(ac_def) = tx
+						.get_db_access(db_def.namespace_id, db_def.database_id, ac_name, None)
+						.await?
+					else {
+						return Ok(CatalogUserCheck::Removed);
+					};
+					if !matches!(ac_def.access_type, AccessType::Bearer(_)) {
+						return Ok(CatalogUserCheck::NotCatalogUser);
+					}
+					let Some(grant) = tx
+						.get_db_access_grant(
+							db_def.namespace_id,
+							db_def.database_id,
+							ac_name,
+							grant_id,
+							None,
+						)
+						.await?
+					else {
+						return Ok(CatalogUserCheck::Removed);
+					};
+					if crate::iam::signin::require_active_grant(&grant).is_err()
+						|| grant.subject.id() != au.id()
+					{
+						return Ok(CatalogUserCheck::Removed);
+					}
+					match &grant.subject {
+						Subject::Record(_) => Ok(CatalogUserCheck::Active(au.clone())),
+						Subject::User(name) => {
+							let Some(user_def) = tx
+								.get_db_user(db_def.namespace_id, db_def.database_id, name, None)
+								.await?
+							else {
+								return Ok(CatalogUserCheck::Removed);
+							};
+							let actor = Actor::from_role_names(
+								name.clone(),
+								&user_def.roles,
+								level.clone(),
+							)?;
+							Ok(CatalogUserCheck::Active(Auth::new(actor)))
+						}
+					}
+				}
+				Level::No => Ok(CatalogUserCheck::Removed),
+			}
+		}
+		.await;
+
+		return match outcome {
+			Ok(check) => {
+				tx.cancel().await.map_err(map_storage_err)?;
+				Ok(check)
+			}
+			Err(err) => {
+				let _ = tx.cancel().await;
+				Err(map_storage_err(err))
+			}
+		};
+	}
+
+	if au.is_anon() || au.is_record() || (au.id() == "system_auth" && tk.is_none()) {
+		return Ok(CatalogUserCheck::NotCatalogUser);
+	}
+
+	let level = au.level().clone();
+	let user_id = au.id().to_owned();
+	let tx = kvs.transaction(TransactionType::Read).await.map_err(map_storage_err)?;
+	let looked_up = match &level {
+		Level::Root => tx.get_root_user(&user_id, None).await,
+		Level::Namespace(ns) => match tx.get_ns_by_name(ns, None).await {
+			Ok(Some(ns_def)) => tx.get_ns_user(ns_def.namespace_id, &user_id, None).await,
+			Ok(None) => Ok(None),
+			Err(err) => Err(err),
+		},
+		Level::Database(ns, db) => match tx.get_db_by_name(ns, db, None).await {
+			Ok(Some(db_def)) => {
+				tx.get_db_user(db_def.namespace_id, db_def.database_id, &user_id, None).await
+			}
+			Ok(None) => Ok(None),
+			Err(err) => Err(err),
+		},
+		Level::No | Level::Record(..) => Ok(None),
+	};
+	let user_def = match looked_up {
+		Ok(opt) => {
+			tx.cancel().await.map_err(map_storage_err)?;
+			opt
+		}
+		Err(err) => {
+			let _ = tx.cancel().await;
+			return Err(map_storage_err(err));
+		}
+	};
+	let Some(user_def) = user_def else {
+		return Ok(CatalogUserCheck::Removed);
+	};
+	let actor =
+		Actor::from_role_names(user_id, &user_def.roles, level).map_err(types_error_from_anyhow)?;
+	Ok(CatalogUserCheck::Active(Auth::new(actor)))
+}
+
+/// The identity and authorization context a session is acting as, captured so a
+/// change can be detected.
+///
+/// SECURITY: LIVE queries capture the session's auth principal, granted roles,
+/// `CONTEXT` payload, and `$token` claims at registration time. When an
+/// auth-lifecycle operation or credential rotation changes any of those on the
+/// same connection, captured snapshots would continue to dispatch notifications
+/// under the prior authorization context. Callers snapshot the principal before
+/// the operation and tear LIVE subscriptions down when it changes. Token
+/// refresh with identical roles, `CONTEXT`, and non-volatile `$token` claims
+/// leaves the snapshot unchanged and preserves the subscriptions.
 ///
 /// Lives here rather than beside any one caller because every transport that
 /// accepts an auth-lifecycle operation has to apply the same rule; a second
 /// copy of "what counts as a change" is what lets two transports drift apart.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthPrincipalSnapshot {
 	id: String,
 	level: Level,
+	roles: Vec<Role>,
 	data: Option<SessionData>,
+	token_claims: Option<[u8; 32]>,
 }
 
 impl AuthPrincipalSnapshot {
-	/// Capture the principal `session` is currently acting as.
+	/// Capture the principal and authorization claims `session` is currently acting as.
 	pub fn capture(session: &Session) -> Self {
 		Self {
 			id: session.au.id().to_string(),
 			level: session.au.level().clone(),
+			roles: canonical_roles(&session.au),
 			data: session.data.clone(),
+			token_claims: token_claims_digest(session.tk.as_ref(), session.au.is_record()),
 		}
 	}
 
-	/// Whether `session` is now acting as a different principal.
+	/// Whether `session` is now acting under a different principal, role set,
+	/// `CONTEXT` payload, or non-volatile `$token` claim set.
 	///
-	/// The `CONTEXT` payload counts as part of the principal. Permissions read
-	/// it as `$session.data`, and a LIVE subscription evaluates them against
-	/// the session snapshot frozen at registration — so if a re-authentication
-	/// recomputes a *different* payload (a grant revoked in the table, seen on
-	/// the next refresh-token rotation), subscriptions registered under the old
-	/// one would keep dispatching under it indefinitely, since refresh tokens
-	/// rotate without bound. Treating a changed payload as a changed principal
-	/// tears those down, which is the same rule GHSA-2xrp-m9c6-75rj applied to
-	/// the auth principal itself. An unchanged payload compares equal and
-	/// preserves the subscriptions, so an ordinary refresh is unaffected.
-	///
-	/// "Unchanged" here means [`SessionData`]'s own equality, which is
-	/// order-insensitive for arrays and sets: a rescan that returns the same
-	/// grants in a different order is not a change, and must not cost the
-	/// subscriber their LIVE queries. See the note on [`SessionData`]'s
-	/// [`PartialEq`] impl for what that trades away.
+	/// The `CONTEXT` payload (`$session.data`), granted [`Role`] set, and
+	/// non-volatile `$token` claims (`iat`, `nbf`, `exp`, `jti` excluded) all
+	/// count as part of the principal because LIVE subscriptions evaluate
+	/// permissions against the session snapshot frozen at registration. An
+	/// unchanged payload and claim set compare equal and preserve the
+	/// subscriptions across ordinary token refreshes.
 	pub fn differs_from(&self, session: &Session) -> bool {
-		session.au.id() != self.id || session.au.level() != &self.level || session.data != self.data
+		session.au.id() != self.id
+			|| session.au.level() != &self.level
+			|| canonical_roles(&session.au) != self.roles
+			|| session.data != self.data
+			|| token_claims_digest(session.tk.as_ref(), session.au.is_record()) != self.token_claims
 	}
 }
 
@@ -1297,5 +1715,377 @@ mod tests {
 			(0..SMALL_VALUE_NODES).map(|n| PublicValue::from_t(n as i64)).collect(),
 		));
 		assert!(!session.values_are_cacheable());
+	}
+
+	#[test]
+	fn auth_principal_snapshot_tracks_roles_and_non_volatile_token_claims() {
+		use std::collections::BTreeMap;
+
+		use surrealdb_types::{Object, Value as PV};
+
+		use crate::iam::Actor;
+
+		let token_with = |org: Option<&str>, iat: i64, exp: i64, jti: &str| {
+			let mut map = BTreeMap::from([
+				("sub".to_owned(), PV::String("alice".to_owned())),
+				("iat".to_owned(), PV::Number(iat.into())),
+				("nbf".to_owned(), PV::Number(iat.into())),
+				("exp".to_owned(), PV::Number(exp.into())),
+				("jti".to_owned(), PV::String(jti.to_owned())),
+			]);
+			if let Some(org) = org {
+				map.insert("org".to_owned(), PV::String(org.to_owned()));
+			}
+			PV::Object(Object::from(map))
+		};
+
+		let session_for = |roles: Vec<Role>, tk: Option<PV>| Session {
+			au: Arc::new(Auth::new(Actor::new(
+				"jwt_ac/alice".to_owned(),
+				roles,
+				Level::Database("ns".to_owned(), "db".to_owned()),
+			))),
+			ac: Some("jwt_ac".to_owned()),
+			tk,
+			..Session::default()
+		};
+
+		let base =
+			session_for(vec![Role::Viewer], Some(token_with(Some("acme"), 1000, 2000, "jti-1")));
+		let snap = AuthPrincipalSnapshot::capture(&base);
+
+		// Rotating only `iat`, `nbf`, `exp`, and `jti` keeps the principal unchanged.
+		let refreshed =
+			session_for(vec![Role::Viewer], Some(token_with(Some("acme"), 1500, 2500, "jti-2")));
+		assert!(!snap.differs_from(&refreshed));
+
+		// Reordering duplicate/multiple roles keeps the same canonical role set.
+		let multi = session_for(
+			vec![Role::Editor, Role::Viewer],
+			Some(token_with(Some("acme"), 1000, 2000, "jti-1")),
+		);
+		let multi_reordered = session_for(
+			vec![Role::Viewer, Role::Editor, Role::Viewer],
+			Some(token_with(Some("acme"), 1600, 2600, "jti-3")),
+		);
+		assert!(!AuthPrincipalSnapshot::capture(&multi).differs_from(&multi_reordered));
+
+		// Stripping roles (`[Viewer] -> []`) or downgrading (`[Owner] -> [Viewer]`) changes the
+		// principal.
+		let roleless = session_for(vec![], Some(token_with(Some("acme"), 1500, 2500, "jti-2")));
+		assert!(snap.differs_from(&roleless));
+		let owner =
+			session_for(vec![Role::Owner], Some(token_with(Some("acme"), 1500, 2500, "jti-2")));
+		assert!(AuthPrincipalSnapshot::capture(&owner).differs_from(&refreshed));
+
+		// Modifying or revoking a custom `$token` claim (`$token.org`) changes the principal.
+		let changed_org =
+			session_for(vec![Role::Viewer], Some(token_with(Some("globex"), 1500, 2500, "jti-2")));
+		assert!(snap.differs_from(&changed_org));
+		let revoked_org =
+			session_for(vec![Role::Viewer], Some(token_with(None, 1500, 2500, "jti-2")));
+		assert!(snap.differs_from(&revoked_org));
+
+		// `reconciled_session_exp` never slides `exp` forward when the same credential is
+		// re-verified, tightens when `incoming_exp < current_exp`, and adopts `incoming_exp` on
+		// token rotation.
+		let tk1 = token_with(Some("acme"), 1000, 2000, "jti-1");
+		let tk2 = token_with(Some("acme"), 1500, 2500, "jti-2");
+		assert_eq!(
+			reconciled_session_exp(
+				Some(&tk1),
+				Some("ac"),
+				Some(2000),
+				Some(&tk1),
+				Some("ac"),
+				Some(2600)
+			),
+			Some(2000)
+		);
+		assert_eq!(
+			reconciled_session_exp(
+				Some(&tk1),
+				Some("ac"),
+				Some(2000),
+				Some(&tk1),
+				Some("ac"),
+				Some(1800)
+			),
+			Some(1800)
+		);
+		assert_eq!(reconciled_session_exp(None, None, None, None, None, Some(1800)), Some(1800));
+		assert_eq!(
+			reconciled_session_exp(
+				Some(&tk1),
+				Some("ac"),
+				Some(2000),
+				Some(&tk2),
+				Some("ac"),
+				Some(2500)
+			),
+			Some(2500)
+		);
+
+		assert!(method_allows_expired_session(surrealdb_rpc::Method::Cancel));
+		assert!(method_allows_expired_session(surrealdb_rpc::Method::QueryCancel));
+		assert!(!method_allows_expired_session(surrealdb_rpc::Method::Commit));
+		assert!(!method_allows_expired_session(surrealdb_rpc::Method::Query));
+
+		assert!(method_skips_catalog_reverify(surrealdb_rpc::Method::Detach));
+		assert!(method_skips_catalog_reverify(surrealdb_rpc::Method::Invalidate));
+		assert!(method_skips_catalog_reverify(surrealdb_rpc::Method::Reset));
+		assert!(method_skips_catalog_reverify(surrealdb_rpc::Method::Cancel));
+		assert!(method_skips_catalog_reverify(surrealdb_rpc::Method::QueryCancel));
+		assert!(method_skips_catalog_reverify(surrealdb_rpc::Method::Ping));
+		assert!(method_skips_catalog_reverify(surrealdb_rpc::Method::Version));
+		assert!(!method_skips_catalog_reverify(surrealdb_rpc::Method::Commit));
+		assert!(!method_skips_catalog_reverify(surrealdb_rpc::Method::Query));
+		assert!(!method_skips_catalog_reverify(surrealdb_rpc::Method::Attach));
+
+		// Record principals (`is_record == true`) ignore top-level `"ID"` / `"id"` in
+		// `token_claims_digest` so `DEFINE ACCESS ... TYPE RECORD ... AUTHENTICATE ... WITH
+		// REFRESH` preserves LIVE queries when the first refresh updates `$token.ID` from
+		// `cred:1` to `acct:1`, while `TYPE JWT` principals still hash `"ID"`.
+		let mut rec_tk1_map = BTreeMap::new();
+		rec_tk1_map.insert("ID".to_owned(), PublicValue::String("cred:1".to_owned()));
+		rec_tk1_map.insert("org".to_owned(), PublicValue::String("acme".to_owned()));
+		let rec_tk1 = PublicValue::Object(surrealdb_types::Object::from(rec_tk1_map));
+		let mut rec_tk2_map = BTreeMap::new();
+		rec_tk2_map.insert("ID".to_owned(), PublicValue::String("acct:1".to_owned()));
+		rec_tk2_map.insert("org".to_owned(), PublicValue::String("acme".to_owned()));
+		let rec_tk2 = PublicValue::Object(surrealdb_types::Object::from(rec_tk2_map));
+		assert_eq!(
+			token_claims_digest(Some(&rec_tk1), true),
+			token_claims_digest(Some(&rec_tk2), true)
+		);
+		assert_ne!(
+			token_claims_digest(Some(&rec_tk1), false),
+			token_claims_digest(Some(&rec_tk2), false)
+		);
+	}
+
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn reverify_catalog_user_detects_role_changes_bearer_revocation_and_sanitizes_storage_errors()
+	 {
+		use std::collections::BTreeMap;
+		use std::future::Future;
+		use std::pin::Pin;
+		use std::sync::atomic::{AtomicBool, Ordering};
+
+		use surrealdb_cnf::ConfigMap;
+		use surrealdb_kvs::{
+			Error as KvsError, Metrics, Result as KvsResult, Transactable, TransactionBuilder,
+			TransactionType,
+		};
+		use tokio_util::sync::CancellationToken;
+
+		use crate::CommunityComposer;
+		use crate::iam::Actor;
+		use crate::kvs::{Datastore, TransactionBuilderFactory, TransactionBuilderParts};
+
+		struct FailOpenBuilder {
+			inner: Box<dyn TransactionBuilder>,
+			fail_open: Arc<AtomicBool>,
+		}
+
+		impl TransactionBuilder for FailOpenBuilder {
+			fn name(&self) -> &'static str {
+				self.inner.name()
+			}
+
+			fn new_transaction(
+				&self,
+				ty: TransactionType,
+			) -> Pin<Box<dyn Future<Output = KvsResult<(Box<dyn Transactable>, bool)>> + Send + '_>>
+			{
+				Box::pin(async move {
+					if self.fail_open.load(Ordering::SeqCst) {
+						return Err(KvsError::Datastore(
+							"surrealds: node 1 does not serve transactions: a recovery driver owns the log"
+								.to_owned(),
+						));
+					}
+					self.inner.new_transaction(ty).await
+				})
+			}
+
+			fn shutdown(&self) -> Pin<Box<dyn Future<Output = KvsResult<()>> + Send + '_>> {
+				self.inner.shutdown()
+			}
+
+			fn register_metrics(&self) -> Option<Metrics> {
+				self.inner.register_metrics()
+			}
+
+			fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+				self.inner.collect_u64_metric(metric)
+			}
+		}
+
+		struct FailOpenComposer(Arc<AtomicBool>);
+
+		impl TransactionBuilderFactory for FailOpenComposer {
+			type RouterState = ();
+
+			async fn new_transaction_builder(
+				&self,
+				path: &str,
+				canceller: CancellationToken,
+				config: ConfigMap,
+			) -> anyhow::Result<TransactionBuilderParts<Self::RouterState>> {
+				let parts =
+					CommunityComposer().new_transaction_builder(path, canceller, config).await?;
+				Ok(TransactionBuilderParts::without_router_state(Box::new(FailOpenBuilder {
+					inner: parts.builder,
+					fail_open: Arc::clone(&self.0),
+				})))
+			}
+
+			fn path_valid(&self, v: &str) -> anyhow::Result<String> {
+				CommunityComposer().path_valid(v)
+			}
+		}
+
+		let fail_open = Arc::new(AtomicBool::new(false));
+		let ds = Datastore::builder()
+			.build_with_factory_path("memory", FailOpenComposer(Arc::clone(&fail_open)))
+			.await
+			.unwrap();
+		let owner = Session::owner().with_ns("ns1").with_db("db1");
+		let mut setup = ds
+			.execute(
+				"
+				DEFINE NAMESPACE ns1;
+				DEFINE DATABASE db1;
+				DEFINE USER alice ON DATABASE PASSWORD 'secret-pass' ROLES OWNER;
+				DEFINE ACCESS api_key ON DATABASE TYPE BEARER FOR USER;
+				DEFINE ACCESS ext_idp ON DATABASE TYPE JWT ALGORITHM HS512 KEY '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+				ACCESS api_key ON DATABASE GRANT FOR USER alice;
+				",
+				&owner,
+				None,
+			)
+			.await
+			.unwrap();
+		let grant_val = setup.pop().unwrap().result.unwrap();
+		let PublicValue::Object(grant_obj) = grant_val else {
+			panic!("expected bearer grant object, got {grant_val:?}");
+		};
+		let Some(PublicValue::String(grant_id)) = grant_obj.get("id") else {
+			panic!("expected string grant id, got {grant_obj:?}");
+		};
+
+		// Internal `system_auth` fixture with `tk == None` is skipped.
+		assert_eq!(
+			reverify_catalog_user(&ds, &owner.au, owner.ac.as_deref(), owner.tk.as_ref())
+				.await
+				.unwrap(),
+			CatalogUserCheck::NotCatalogUser
+		);
+
+		let alice_au = Auth::new(Actor::new(
+			"alice".to_owned(),
+			vec![Role::Owner],
+			Level::Database("ns1".to_owned(), "db1".to_owned()),
+		));
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, None, None).await.unwrap(),
+			CatalogUserCheck::Active(alice_au.clone())
+		);
+
+		// Transient KVS outage during re-verification surfaces a sanitized connection error
+		// (`StorageUnavailable`) rather than `Removed` or leaking `surrealds:` internals.
+		fail_open.store(true, Ordering::SeqCst);
+		let storage_err = reverify_catalog_user(&ds, &alice_au, None, None)
+			.await
+			.expect_err("storage outage must fail with retryable error");
+		assert!(storage_err.is_connection(), "expected connection error, got {storage_err:?}");
+		assert!(
+			!storage_err.to_string().contains("surrealds:"),
+			"must sanitize internal backend error: {storage_err}"
+		);
+		fail_open.store(false, Ordering::SeqCst);
+
+		// Bearer grant session reflects active grant, user role downgrade, and grant revocation.
+		let bearer_tk = PublicValue::Object(surrealdb_types::Object::from(BTreeMap::from([(
+			"GR".to_owned(),
+			PublicValue::String(grant_id.clone()),
+		)])));
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, Some("api_key"), Some(&bearer_tk)).await.unwrap(),
+			CatalogUserCheck::Active(alice_au.clone())
+		);
+
+		// A `TYPE JWT` session carrying custom `"GR"` or `"gr"` claims is NOT a `BEARER` grant and
+		// must return `NotCatalogUser` rather than `Removed`.
+		let jwt_tk_upper = PublicValue::Object(surrealdb_types::Object::from(BTreeMap::from([(
+			"GR".to_owned(),
+			PublicValue::String("external-group".to_owned()),
+		)])));
+		let jwt_tk_lower = PublicValue::Object(surrealdb_types::Object::from(BTreeMap::from([(
+			"gr".to_owned(),
+			PublicValue::String(grant_id.clone()),
+		)])));
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, Some("ext_idp"), Some(&jwt_tk_upper))
+				.await
+				.unwrap(),
+			CatalogUserCheck::NotCatalogUser
+		);
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, Some("api_key"), Some(&jwt_tk_lower))
+				.await
+				.unwrap(),
+			CatalogUserCheck::NotCatalogUser
+		);
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, Some("removed_access"), Some(&jwt_tk_upper))
+				.await
+				.unwrap(),
+			CatalogUserCheck::Removed
+		);
+
+		// Downgrade `alice` from OWNER to VIEWER: both direct user and bearer grant reflect it.
+		ds.execute(
+			"DEFINE USER OVERWRITE alice ON DATABASE PASSWORD 'secret-pass' ROLES VIEWER;",
+			&owner,
+			None,
+		)
+		.await
+		.unwrap();
+		let expected_viewer = Auth::new(Actor::new(
+			"alice".to_owned(),
+			vec![Role::Viewer],
+			Level::Database("ns1".to_owned(), "db1".to_owned()),
+		));
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, None, None).await.unwrap(),
+			CatalogUserCheck::Active(expected_viewer.clone())
+		);
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, Some("api_key"), Some(&bearer_tk)).await.unwrap(),
+			CatalogUserCheck::Active(expected_viewer)
+		);
+
+		// Revoke the bearer grant: bearer session reports `Removed`, while direct catalog user
+		// remains active until `REMOVE USER`.
+		ds.execute(&format!("ACCESS api_key ON DATABASE REVOKE GRANT {grant_id};"), &owner, None)
+			.await
+			.unwrap()[0]
+			.result
+			.as_ref()
+			.unwrap();
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, Some("api_key"), Some(&bearer_tk)).await.unwrap(),
+			CatalogUserCheck::Removed
+		);
+
+		// Remove `alice` completely.
+		ds.execute("REMOVE USER alice ON DATABASE;", &owner, None).await.unwrap();
+		assert_eq!(
+			reverify_catalog_user(&ds, &alice_au, None, None).await.unwrap(),
+			CatalogUserCheck::Removed
+		);
 	}
 }

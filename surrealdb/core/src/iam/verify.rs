@@ -207,6 +207,12 @@ pub async fn basic(
 				Ok(())
 			}
 			Err(err) => {
+				if crate::iam::is_storage_unavailable(&err) {
+					debug!(
+						"Storage unavailable while verifying basic credentials for user `{user}` in database `{ns}/{db}`: {err}"
+					);
+					return Err(crate::iam::sanitize_storage_error(kvs, err));
+				}
 				debug!(
 					"Failed to verify basic credentials for user `{user}` in database `{ns}/{db}`: {err}"
 				);
@@ -232,6 +238,12 @@ pub async fn basic(
 				Ok(())
 			}
 			Err(err) => {
+				if crate::iam::is_storage_unavailable(&err) {
+					debug!(
+						"Storage unavailable while verifying basic credentials for user `{user}` in namespace `{ns}`: {err}"
+					);
+					return Err(crate::iam::sanitize_storage_error(kvs, err));
+				}
 				debug!(
 					"Failed to verify basic credentials for user `{user}` in namespace `{ns}`: {err}"
 				);
@@ -254,6 +266,12 @@ pub async fn basic(
 				Ok(())
 			}
 			Err(err) => {
+				if crate::iam::is_storage_unavailable(&err) {
+					debug!(
+						"Storage unavailable while verifying basic credentials for root user `{user}`: {err}"
+					);
+					return Err(crate::iam::sanitize_storage_error(kvs, err));
+				}
 				debug!("Failed to verify basic credentials for root user `{user}`: {err}");
 				Err(AuthError::InvalidAuth.into())
 			}
@@ -282,7 +300,9 @@ pub async fn token(kvs: &Datastore, session: &mut Session, token: &str) -> Resul
 	// Decode the token without verifying to extract routing claims
 	let token_data = decode_claims_unverified(token)?;
 	let token_exp = token_data.claims.exp;
-	token_principal(kvs, session, token, token_data).await?;
+	token_principal(kvs, session, token, token_data)
+		.await
+		.map_err(|e| crate::iam::sanitize_storage_error(kvs, e))?;
 	if let Some(token_exp) = token_exp {
 		session.exp = Some(session.exp.map_or(token_exp, |exp| exp.min(token_exp)));
 	}
@@ -622,7 +642,11 @@ async fn token_principal(
 				tx.get_db_user(db_def.namespace_id, db_def.database_id, id, None).await.map_err(
 					|e| {
 						debug!("Error while authenticating to database `{db}`: {e}");
-						anyhow::Error::new(AuthError::InvalidAuth)
+						if crate::iam::is_storage_unavailable(&e) {
+							e
+						} else {
+							anyhow::Error::new(AuthError::InvalidAuth)
+						}
 					}
 				)
 			) {
@@ -741,7 +765,11 @@ async fn token_principal(
 				tx,
 				tx.get_ns_user(ns_def.namespace_id, id, None).await.map_err(|e| {
 					debug!("Error while authenticating to namespace `{ns}`: {e}");
-					anyhow::Error::new(AuthError::InvalidAuth)
+					if crate::iam::is_storage_unavailable(&e) {
+						e
+					} else {
+						anyhow::Error::new(AuthError::InvalidAuth)
+					}
 				})
 			) {
 				Some(de) => de,
@@ -832,14 +860,24 @@ async fn token_principal(
 			trace!("Authenticating to root level with user `{}`", id);
 			// Create a new readonly transaction
 			let tx = kvs.transaction(Read).await?;
-			// Get the namespace user
-			let de = catch!(
+			// Get the root user
+			let de = match catch!(
 				tx,
-				tx.expect_root_user(id).await.map_err(|e| {
+				tx.get_root_user(id, None).await.map_err(|e| {
 					debug!("Error while authenticating to root: {e}");
-					anyhow::Error::new(AuthError::InvalidAuth)
+					if crate::iam::is_storage_unavailable(&e) {
+						e
+					} else {
+						anyhow::Error::new(AuthError::InvalidAuth)
+					}
 				})
-			);
+			) {
+				Some(de) => de,
+				None => {
+					let _ = tx.cancel().await;
+					return Err(AuthError::InvalidAuth.into());
+				}
+			};
 			// Ensure that the transaction is cancelled
 			tx.cancel().await?;
 			// Check the algorithm
@@ -4381,5 +4419,429 @@ dn/RsYEONbwQSjIfMPkvxF+8HQ==
 			token(&ds, &mut Session::default(), &unsupported_jwt).await.is_err(),
 			"token selecting an unsupported JWK key type must be rejected"
 		);
+	}
+}
+
+#[cfg(all(test, feature = "kv-mem"))]
+#[allow(clippy::unwrap_used)]
+mod storage_unavailable_tests {
+	use std::sync::Mutex;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	use common::future::BoxFut;
+	use surrealdb_kvs::{
+		Error as KvsError, Key, KeyRange, KeysResult, Metrics, Result as KvsResult, ScanResult,
+		Transactable, TransactionBuilder, TransactionType, Val,
+	};
+	use surrealdb_rpc::Token;
+
+	use super::*;
+	use crate::iam::{is_storage_unavailable, signin};
+	use crate::kvs::{TransactionBuilderFactory, TransactionBuilderParts};
+	use crate::types::PublicVariables;
+
+	#[derive(Clone, Copy)]
+	enum Fault {
+		None,
+		RefuseOpen,
+		FailReadAt(usize),
+	}
+
+	struct FaultState {
+		mode: Mutex<Fault>,
+		reads: AtomicUsize,
+	}
+
+	impl FaultState {
+		fn new() -> Arc<Self> {
+			Arc::new(Self {
+				mode: Mutex::new(Fault::None),
+				reads: AtomicUsize::new(0),
+			})
+		}
+
+		fn set(&self, fault: Fault) {
+			self.reads.store(0, Ordering::SeqCst);
+			*self.mode.lock().unwrap() = fault;
+		}
+
+		fn check_open(&self) -> KvsResult<()> {
+			if matches!(*self.mode.lock().unwrap(), Fault::RefuseOpen) {
+				return Err(KvsError::Datastore(
+					"surrealds: node 1 does not serve transactions: a recovery driver owns the log"
+						.to_string(),
+				));
+			}
+			Ok(())
+		}
+
+		fn check_read(&self) -> KvsResult<()> {
+			if let Fault::FailReadAt(target) = *self.mode.lock().unwrap() {
+				let idx = self.reads.fetch_add(1, Ordering::SeqCst);
+				if idx >= target {
+					return Err(KvsError::Datastore(
+						"surrealds: the sequencer refused a routed request: epoch changed"
+							.to_string(),
+					));
+				}
+			}
+			Ok(())
+		}
+	}
+
+	struct FaultyBuilder {
+		inner: Box<dyn TransactionBuilder>,
+		state: Arc<FaultState>,
+	}
+
+	struct FaultyTx {
+		inner: Box<dyn Transactable>,
+		state: Arc<FaultState>,
+	}
+
+	impl TransactionBuilder for FaultyBuilder {
+		fn name(&self) -> &'static str {
+			self.inner.name()
+		}
+
+		fn new_transaction(
+			&self,
+			write: TransactionType,
+		) -> BoxFut<'_, KvsResult<(Box<dyn Transactable>, bool)>> {
+			Box::pin(async move {
+				self.state.check_open()?;
+				let (inner, local) = self.inner.new_transaction(write).await?;
+				let tx: Box<dyn Transactable> = Box::new(FaultyTx {
+					inner,
+					state: Arc::clone(&self.state),
+				});
+				Ok((tx, local))
+			})
+		}
+
+		fn shutdown(&self) -> BoxFut<'_, KvsResult<()>> {
+			self.inner.shutdown()
+		}
+
+		fn register_metrics(&self) -> Option<Metrics> {
+			self.inner.register_metrics()
+		}
+
+		fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+			self.inner.collect_u64_metric(metric)
+		}
+	}
+
+	impl Transactable for FaultyTx {
+		fn kind(&self) -> &'static str {
+			self.inner.kind()
+		}
+		fn sole_writer(&self) -> bool {
+			self.inner.sole_writer()
+		}
+		fn closed(&self) -> bool {
+			self.inner.closed()
+		}
+		fn writeable(&self) -> bool {
+			self.inner.writeable()
+		}
+		fn cancel<'a>(&'a self) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.cancel()
+		}
+		fn commit<'a>(&'a self) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.commit()
+		}
+		fn exists<'a>(&'a self, key: Key<'a>, version: Option<u64>) -> BoxFut<'a, KvsResult<bool>> {
+			Box::pin(async move {
+				self.state.check_read()?;
+				self.inner.exists(key, version).await
+			})
+		}
+		fn get<'a>(
+			&'a self,
+			key: Key<'a>,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<Option<Val>>> {
+			Box::pin(async move {
+				self.state.check_read()?;
+				self.inner.get(key, version).await
+			})
+		}
+		fn getu<'a>(&'a self, key: Key<'a>) -> BoxFut<'a, KvsResult<Option<Val>>> {
+			Box::pin(async move {
+				self.state.check_read()?;
+				self.inner.getu(key).await
+			})
+		}
+		fn shared_locked_reads(&self) -> bool {
+			self.inner.shared_locked_reads()
+		}
+		fn set<'a>(&'a self, key: Key<'a>, val: Val) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.set(key, val)
+		}
+		fn put<'a>(&'a self, key: Key<'a>, val: Val) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.put(key, val)
+		}
+		fn putc<'a>(
+			&'a self,
+			key: Key<'a>,
+			val: Val,
+			chk: Option<Val>,
+		) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.putc(key, val, chk)
+		}
+		fn del<'a>(&'a self, key: Key<'a>) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.del(key)
+		}
+		fn delc<'a>(&'a self, key: Key<'a>, chk: Option<&'a [u8]>) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.delc(key, chk)
+		}
+		fn delr<'a>(&'a self, rng: KeyRange<'a>) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.delr(rng)
+		}
+		fn clrr<'a>(&'a self, rng: KeyRange<'a>) -> BoxFut<'a, KvsResult<()>> {
+			self.inner.clrr(rng)
+		}
+		fn keys<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			limit: u32,
+			skip: u32,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<KeysResult>> {
+			self.inner.keys(rng, limit, skip, version)
+		}
+		fn keysr<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			limit: u32,
+			skip: u32,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<KeysResult>> {
+			self.inner.keysr(rng, limit, skip, version)
+		}
+		fn scan<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			limit: u32,
+			skip: u32,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<ScanResult>> {
+			Box::pin(async move {
+				self.state.check_read()?;
+				self.inner.scan(rng, limit, skip, version).await
+			})
+		}
+		fn scanr<'a>(
+			&'a self,
+			rng: KeyRange<'a>,
+			limit: u32,
+			skip: u32,
+			version: Option<u64>,
+		) -> BoxFut<'a, KvsResult<ScanResult>> {
+			Box::pin(async move {
+				self.state.check_read()?;
+				self.inner.scanr(rng, limit, skip, version).await
+			})
+		}
+		fn new_save_point(&self) -> BoxFut<'_, KvsResult<()>> {
+			self.inner.new_save_point()
+		}
+		fn release_last_save_point(&self) -> BoxFut<'_, KvsResult<()>> {
+			self.inner.release_last_save_point()
+		}
+		fn rollback_to_save_point(&self) -> BoxFut<'_, KvsResult<()>> {
+			self.inner.rollback_to_save_point()
+		}
+	}
+
+	struct FaultyComposer(Arc<FaultState>);
+
+	impl TransactionBuilderFactory for FaultyComposer {
+		type RouterState = ();
+
+		async fn new_transaction_builder(
+			&self,
+			path: &str,
+			canceller: tokio_util::sync::CancellationToken,
+			config: surrealdb_cnf::ConfigMap,
+		) -> Result<TransactionBuilderParts<Self::RouterState>> {
+			let parts =
+				crate::CommunityComposer().new_transaction_builder(path, canceller, config).await?;
+			Ok(TransactionBuilderParts::without_router_state(Box::new(FaultyBuilder {
+				inner: parts.builder,
+				state: Arc::clone(&self.0),
+			})))
+		}
+
+		fn path_valid(&self, v: &str) -> Result<String> {
+			crate::CommunityComposer().path_valid(v)
+		}
+	}
+
+	fn access_str(t: Token) -> String {
+		match t {
+			Token::Access(s)
+			| Token::WithRefresh {
+				access: s,
+				..
+			} => s,
+		}
+	}
+
+	#[tokio::test]
+	async fn storage_unavailability_during_verification_is_distinct_from_invalid_auth() {
+		let state = FaultState::new();
+		let ds = Datastore::builder()
+			.build_with_factory_path("memory", FaultyComposer(Arc::clone(&state)))
+			.await
+			.unwrap();
+
+		let owner = Session::owner().with_ns("ns1").with_db("db1");
+		ds.execute(
+			"DEFINE USER root_u ON ROOT PASSWORD 'secret' ROLES OWNER;
+			 DEFINE NAMESPACE ns1;
+			 USE NS ns1;
+			 DEFINE USER ns_u ON NAMESPACE PASSWORD 'secret' ROLES OWNER;
+			 DEFINE DATABASE db1;
+			 USE DB db1;
+			 DEFINE USER db_u ON DATABASE PASSWORD 'secret' ROLES OWNER;
+			 DEFINE TABLE acct SCHEMALESS PERMISSIONS FULL;
+			 CREATE acct:alice SET active = true;
+			 DEFINE ACCESS rec_ac ON DATABASE TYPE RECORD
+				SIGNIN (SELECT * FROM acct WHERE id = acct:alice)
+				AUTHENTICATE (IF $auth.active { RETURN $auth.id })
+				CONTEXT ({ role: 'member' })
+				DURATION FOR TOKEN 1h, FOR SESSION 1h;",
+			&owner,
+			None,
+		)
+		.await
+		.unwrap();
+
+		let root_jwt = access_str(
+			signin::root_user(&ds, &mut Session::default(), "root_u".into(), "secret".into())
+				.await
+				.unwrap(),
+		);
+		let ns_jwt = access_str(
+			signin::ns_user(
+				&ds,
+				&mut Session::default(),
+				"ns1".into(),
+				"ns_u".into(),
+				"secret".into(),
+			)
+			.await
+			.unwrap(),
+		);
+		let db_jwt = access_str(
+			signin::db_user(
+				&ds,
+				&mut Session::default(),
+				"ns1".into(),
+				"db1".into(),
+				"db_u".into(),
+				"secret".into(),
+			)
+			.await
+			.unwrap(),
+		);
+		let rec_jwt = access_str(
+			signin::db_access(
+				&ds,
+				&mut Session::default(),
+				"ns1".into(),
+				"db1".into(),
+				"rec_ac".into(),
+				PublicVariables::new(),
+			)
+			.await
+			.unwrap(),
+		);
+
+		// Every KVS failure mode preserves `is_storage_unavailable` rather than
+		// collapsing into `AuthError::InvalidAuth`, across transaction open,
+		// user lookup (`get_root_user`, `get_ns_user`, `get_db_user`), and
+		// record `AUTHENTICATE` / `CONTEXT` evaluation.
+		for fault in
+			[Fault::RefuseOpen, Fault::FailReadAt(0), Fault::FailReadAt(1), Fault::FailReadAt(2)]
+		{
+			for (label, jwt) in
+				[("root", &root_jwt), ("ns", &ns_jwt), ("db", &db_jwt), ("rec", &rec_jwt)]
+			{
+				state.set(fault);
+				let mut sess = Session::default();
+				let res = token(&ds, &mut sess, jwt).await;
+				// If a shallow token finishes in fewer reads than `FailReadAt(n)`,
+				// it succeeds; whenever it errors, the error must be storage-unavailable.
+				if let Err(err) = res {
+					assert!(
+						is_storage_unavailable(&err),
+						"{label} token under fault failed without storage classification: {err:?}"
+					);
+					assert!(
+						matches!(
+							err.downcast_ref::<AuthError>(),
+							Some(AuthError::StorageUnavailable {
+								retryable: true,
+							})
+						),
+						"{label} token under fault must surface sanitized StorageUnavailable: {err:?}"
+					);
+					let wire = crate::err::anyhow_to_types_error(err);
+					assert!(wire.is_connection(), "{label}: {wire:?}");
+					assert!(
+						!wire.to_string().contains("surrealds:"),
+						"{label} wire error leaked backend detail: {wire}"
+					);
+					assert!(sess.au.is_anon(), "failed auth must leave session untouched");
+				}
+			}
+		}
+
+		// Basic authentication likewise preserves storage unavailability across all three levels.
+		for (ns, db, user) in [
+			(None, None, "root_u"),
+			(Some("ns1"), None, "ns_u"),
+			(Some("ns1"), Some("db1"), "db_u"),
+		] {
+			state.set(Fault::RefuseOpen);
+			let err =
+				basic(&ds, &mut Session::default(), user, "secret", ns, db).await.unwrap_err();
+			assert!(is_storage_unavailable(&err), "{user}: {err:?}");
+			assert!(
+				matches!(
+					err.downcast_ref::<AuthError>(),
+					Some(AuthError::StorageUnavailable {
+						retryable: true,
+					})
+				),
+				"{user}: {err:?}"
+			);
+			let wire = crate::err::anyhow_to_types_error(err);
+			assert!(wire.is_connection(), "{user}: {wire:?}");
+			assert!(!wire.to_string().contains("surrealds:"), "{user}: {wire}");
+		}
+
+		// Once storage recovers, every valid credential verifies again.
+		state.set(Fault::None);
+		for jwt in [&root_jwt, &ns_jwt, &db_jwt, &rec_jwt] {
+			token(&ds, &mut Session::default(), jwt).await.unwrap();
+		}
+		basic(&ds, &mut Session::default(), "root_u", "secret", None, None).await.unwrap();
+
+		// Genuine authentication failures still produce `AuthError::InvalidAuth`
+		// and are never classified as storage unavailability.
+		ds.execute("REMOVE USER root_u ON ROOT;", &Session::owner(), None).await.unwrap();
+		let removed_err = token(&ds, &mut Session::default(), &root_jwt).await.unwrap_err();
+		assert!(!is_storage_unavailable(&removed_err));
+		assert!(matches!(removed_err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
+
+		let bad_pass_err = basic(&ds, &mut Session::default(), "ns_u", "wrong", Some("ns1"), None)
+			.await
+			.unwrap_err();
+		assert!(!is_storage_unavailable(&bad_pass_err));
+		assert!(matches!(bad_pass_err.downcast_ref::<AuthError>(), Some(AuthError::InvalidAuth)));
 	}
 }
