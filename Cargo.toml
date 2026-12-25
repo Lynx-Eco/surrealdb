@@ -932,3 +932,9 @@ panic = 'unwind'
 # rustc. Worth it for an iterative profiling loop.
 lto = "thin"
 codegen-units = 16
+
+# The published surrealism crates name surrealdb-types and surrealdb-common from crates.io. They have to
+# share this workspace's copies: with two of each, surrealdb-core's `surrealism` feature does not compile.
+[patch.crates-io]
+surrealdb-common = { path = "surrealdb/common" }
+surrealdb-types = { path = "surrealdb/types" }
