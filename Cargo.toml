@@ -80,7 +80,7 @@ categories = ["database-implementations", "data-structures", "embedded"]
 
 [workspace.dependencies]
 # SurrealDB crates
-surrealdb = { version = "~4.1.1", path = "surrealdb", default-features = false }
+surrealdb = { version = "~4.1.5", path = "surrealdb", default-features = false }
 surrealdb-catalog = { version = "~4.1.5", path = "surrealdb/catalog" }
 surrealdb-expr = { version = "~4.1.5", path = "surrealdb/expr", default-features = false }
 surrealdb-gql = { version = "~4.1.5", path = "surrealdb/gql" }
@@ -92,9 +92,9 @@ surrealdb-datastore = { version = "~4.1.5", path = "surrealdb/datastore" }
 surrealdb-engine-api = { version = "~4.1.5", path = "surrealdb/engine-api" }
 surrealdb-engine-local = { version = "~4.1.5", path = "surrealdb/engine-local", default-features = false }
 surrealdb-server = { version = "~4.1.1", path = "surrealdb/server", default-features = false }
-surrealdb-mcp = { version = "~4.1.1", path = "surrealdb/mcp", default-features = false }
-surrealdb-mywire = { version = "~4.1.1", path = "surrealdb/mywire", default-features = false }
-surrealdb-pgwire = { version = "~4.1.1", path = "surrealdb/pgwire", default-features = false }
+surrealdb-mcp = { version = "~4.1.5", path = "surrealdb/mcp", default-features = false }
+surrealdb-mywire = { version = "~4.1.5", path = "surrealdb/mywire", default-features = false }
+surrealdb-pgwire = { version = "~4.1.5", path = "surrealdb/pgwire", default-features = false }
 surrealdb-types = { version = "~4.1.5", path = "surrealdb/types", default-features = false }
 surrealdb-types-derive = { version = "~4.1.5", path = "surrealdb/types/derive" }
 parse-common = { version = "~4.1.5", package = "surrealdb-parse-common", path = "surrealdb/parse-common" }

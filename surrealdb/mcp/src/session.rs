@@ -60,7 +60,7 @@ impl McpSession {
 		query: &str,
 		vars: Option<Variables>,
 	) -> Result<Vec<QueryResult>, Error> {
-		let session = self.session.read().await;
+		let session = self.session.read().await.clone();
 		self.execute_with_session(&session, query, vars).await
 	}
 
@@ -77,7 +77,7 @@ impl McpSession {
 		query: &str,
 		vars: Option<Variables>,
 	) -> Result<Vec<QueryResult>, Error> {
-		let session = self.session.read().await;
+		let session = self.session.read().await.clone();
 		if !self.ds.allows_query_by_subject(session.au.as_ref()) {
 			let err = surrealdb_types::Error::query(
 				"Capabilities denied this query for the current subject".to_string(),
@@ -344,5 +344,37 @@ impl McpSession {
 	pub(crate) async fn current_ns_db(&self) -> (Option<String>, Option<String>) {
 		let session = self.session.read().await;
 		(session.ns.clone(), session.db.clone())
+	}
+
+	/// Synchronize `$token` and session expiration on the bound MCP session
+	/// when an inbound networked request has been verified as the same subject.
+	pub(crate) async fn refresh_token_state(&self, incoming: &Session) {
+		let needs_update = {
+			let current = self.session.read().await;
+			let next_exp = surrealdb_core::dbs::reconciled_session_exp(
+				current.tk.as_ref(),
+				current.ac.as_deref(),
+				current.exp,
+				incoming.tk.as_ref(),
+				incoming.ac.as_deref(),
+				incoming.exp,
+			);
+			current.tk != incoming.tk || current.exp != next_exp
+		};
+		if needs_update {
+			let mut current = self.session.write().await;
+			let next_exp = surrealdb_core::dbs::reconciled_session_exp(
+				current.tk.as_ref(),
+				current.ac.as_deref(),
+				current.exp,
+				incoming.tk.as_ref(),
+				incoming.ac.as_deref(),
+				incoming.exp,
+			);
+			if current.tk != incoming.tk {
+				current.tk.clone_from(&incoming.tk);
+			}
+			current.exp = next_exp;
+		}
 	}
 }
