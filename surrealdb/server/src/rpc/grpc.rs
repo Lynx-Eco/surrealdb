@@ -54,7 +54,11 @@ use dashmap::DashMap;
 use futures::{Stream, StreamExt};
 use surrealdb_core::channel::{Receiver, bounded};
 use surrealdb_core::ctx::{CancelHandle, ExpireGuard};
-use surrealdb_core::dbs::{AuthPrincipalSnapshot, QueryStreamJob, Session};
+use surrealdb_core::dbs::{
+	AuthPrincipalSnapshot, CatalogUserCheck, QueryStreamJob, Session, clear_session_auth,
+	method_allows_expired_session, method_skips_catalog_reverify, reconciled_session_exp,
+	reverify_catalog_user,
+};
 use surrealdb_core::iam::check::check_ns_db;
 use surrealdb_core::kvs::Datastore;
 use surrealdb_core::rpc::{
@@ -62,14 +66,15 @@ use surrealdb_core::rpc::{
 	with_wall_clock_timeout,
 };
 use surrealdb_datastore::Transaction;
-use surrealdb_iam::Auth;
 use surrealdb_kvs::TransactionType;
 use surrealdb_protocol::method_names;
 use surrealdb_protocol::proto::rpc::v1 as rpc;
 use surrealdb_protocol::proto::rpc::v1::surreal_db_service_server::SurrealDbService;
 use surrealdb_protocol::proto::v1 as proto;
 use surrealdb_rpc::capabilities::{MethodTarget, RouteTarget};
-use surrealdb_rpc::error::{invalid_params, method_not_allowed, session_exists, session_not_found};
+use surrealdb_rpc::error::{
+	invalid_params, method_not_allowed, session_exists, session_expired, session_not_found,
+};
 use surrealdb_rpc::{
 	DbResult, Method, QUERY_STREAM_BUFFER, QueryResult, QueryStreamItem, QueryType, Token, export,
 };
@@ -344,6 +349,29 @@ pub struct Grpc {
 	metrics_observer: Option<Arc<crate::observe::metrics::MetricsObserver>>,
 }
 
+#[derive(Clone, Copy)]
+struct SessionVerifyPolicy {
+	require_active: bool,
+	cleanup_txns_on_inactive: bool,
+	reverify_principal: bool,
+}
+
+impl SessionVerifyPolicy {
+	const ACTIVE: Self = Self {
+		require_active: true,
+		cleanup_txns_on_inactive: true,
+		reverify_principal: true,
+	};
+
+	fn for_method(method: Method) -> Self {
+		Self {
+			require_active: !method_allows_expired_session(method),
+			cleanup_txns_on_inactive: method != Method::Cancel,
+			reverify_principal: !method_skips_catalog_reverify(method),
+		}
+	}
+}
+
 impl Grpc {
 	pub fn new(
 		kvs: Arc<Datastore>,
@@ -404,32 +432,186 @@ impl Grpc {
 	/// be a privilege escalation whichever of the two identities is the more
 	/// privileged.
 	///
+	/// Verifies that `caller` may operate on `session_id`, synchronizing any
+	/// rotated transport credentials or catalog `DEFINE USER` role/removal
+	/// updates and enforcing `Session::expired()` when `require_active` is set.
+	///
 	/// Ephemeral sessions are refused outright: their ids are minted per
 	/// request and must never be reachable from another one.
 	async fn verify_caller_for_session(
 		&self,
 		session_id: &Uuid,
-		caller: &Auth,
+		caller: &Session,
+		policy: SessionVerifyPolicy,
 	) -> Result<(), TypesError> {
 		if self.ephemeral_sessions.contains_key(session_id) {
 			return Err(session_not_found(*session_id));
 		}
 		let session_lock = self.get_session(session_id).await?;
-		let session = session_lock.read().await;
-		// An anonymous caller is the ordinary case, and the id is what
-		// authorises it. A session bound to nobody yet has no principal to
-		// compare against, so the id is all there is either way.
-		if matches!(caller.level(), surrealdb_iam::Level::No)
-			|| matches!(session.au.level(), surrealdb_iam::Level::No)
-		{
+
+		if !caller.au.is_anon() {
+			let (needs_write, read_expired) = {
+				let session = session_lock.read().await;
+				if session.au.is_anon() {
+					(false, session.expired() || caller.expired())
+				} else if session.au.id() != caller.au.id()
+					|| session.au.level() != caller.au.level()
+				{
+					return Err(session_not_found(*session_id));
+				} else {
+					let next_exp = reconciled_session_exp(
+						session.tk.as_ref(),
+						session.ac.as_deref(),
+						session.exp,
+						caller.tk.as_ref(),
+						caller.ac.as_deref(),
+						caller.exp,
+					);
+					let differs = *session.au != *caller.au
+						|| session.ac != caller.ac
+						|| session.tk != caller.tk
+						|| session.rd != caller.rd
+						|| session.data != caller.data
+						|| session.exp != next_exp;
+					(differs, session.expired() || caller.expired())
+				}
+			};
+
+			let mut cleanup_lqs = read_expired;
+			let mut expired = read_expired;
+			if needs_write {
+				let mut session = session_lock.write().await;
+				if session.au.is_anon() {
+					expired = session.expired() || caller.expired();
+					cleanup_lqs = expired;
+				} else if session.au.id() != caller.au.id()
+					|| session.au.level() != caller.au.level()
+				{
+					return Err(session_not_found(*session_id));
+				} else {
+					let snapshot = AuthPrincipalSnapshot::capture(&session);
+					let next_exp = reconciled_session_exp(
+						session.tk.as_ref(),
+						session.ac.as_deref(),
+						session.exp,
+						caller.tk.as_ref(),
+						caller.ac.as_deref(),
+						caller.exp,
+					);
+					if *session.au != *caller.au {
+						session.au = Arc::clone(&caller.au);
+					}
+					if session.ac != caller.ac {
+						session.ac.clone_from(&caller.ac);
+					}
+					if session.tk != caller.tk {
+						session.tk.clone_from(&caller.tk);
+					}
+					if session.rd != caller.rd {
+						session.rd.clone_from(&caller.rd);
+					}
+					if session.data != caller.data {
+						session.data.clone_from(&caller.data);
+					}
+					session.exp = next_exp;
+					expired = session.expired() || caller.expired();
+					cleanup_lqs = snapshot.differs_from(&session) || expired;
+				}
+			}
+			if cleanup_lqs {
+				self.cleanup_lqs(session_id).await;
+			}
+			if expired && (policy.require_active || policy.cleanup_txns_on_inactive) {
+				self.cleanup_txns(session_id).await;
+			}
+			if policy.require_active && expired {
+				return Err(session_expired());
+			}
 			return Ok(());
 		}
-		// Roles are deliberately not compared, so a role grant or revocation
-		// for the same identity does not lock the legitimate owner out.
-		if session.au.id() == caller.id() && session.au.level() == caller.level() {
-			Ok(())
-		} else {
-			Err(session_not_found(*session_id))
+
+		// Anonymous transport headers (the standard SDK path after in-band `Signin` /
+		// `Authenticate`).
+		let (prepared_au, prepared_ac, prepared_tk) = {
+			let session = session_lock.read().await;
+			if session.expired() {
+				drop(session);
+				self.cleanup_lqs(session_id).await;
+				if policy.require_active || policy.cleanup_txns_on_inactive {
+					self.cleanup_txns(session_id).await;
+				}
+				if policy.require_active {
+					return Err(session_expired());
+				}
+				return Ok(());
+			}
+			if session.au.is_anon() || !policy.reverify_principal {
+				return Ok(());
+			}
+			(Arc::clone(&session.au), session.ac.clone(), session.tk.clone())
+		};
+
+		match reverify_catalog_user(
+			&self.kvs,
+			&prepared_au,
+			prepared_ac.as_deref(),
+			prepared_tk.as_ref(),
+		)
+		.await?
+		{
+			CatalogUserCheck::NotCatalogUser => Ok(()),
+			CatalogUserCheck::Active(fresh_au) => {
+				if *prepared_au != fresh_au {
+					let principal_changed = {
+						let mut session = session_lock.write().await;
+						if Arc::ptr_eq(&session.au, &prepared_au)
+							&& session.ac == prepared_ac
+							&& session.tk == prepared_tk
+						{
+							let snapshot = AuthPrincipalSnapshot::capture(&session);
+							session.au = Arc::new(fresh_au);
+							snapshot.differs_from(&session)
+						} else {
+							false
+						}
+					};
+					if principal_changed {
+						self.cleanup_lqs(session_id).await;
+					}
+				}
+				Ok(())
+			}
+			CatalogUserCheck::Removed => {
+				let (cleared, now_active) = {
+					let mut session = session_lock.write().await;
+					let cleared = if Arc::ptr_eq(&session.au, &prepared_au)
+						&& session.ac == prepared_ac
+						&& session.tk == prepared_tk
+					{
+						clear_session_auth(&mut session);
+						true
+					} else {
+						false
+					};
+					let now_active = !session.au.is_anon() && !session.expired();
+					(cleared, now_active)
+				};
+				if cleared || !now_active {
+					self.cleanup_lqs(session_id).await;
+					if policy.require_active || policy.cleanup_txns_on_inactive {
+						self.cleanup_txns(session_id).await;
+					}
+					if policy.require_active {
+						return Err(TypesError::not_allowed(
+							"There was a problem with authentication".to_string(),
+							surrealdb_types::NotAllowedError::Auth(
+								surrealdb_types::AuthError::InvalidAuth,
+							),
+						));
+					}
+				}
+				Ok(())
+			}
 		}
 	}
 
@@ -1038,13 +1220,14 @@ impl GrpcService {
 		&self,
 		context: Option<&rpc::RequestContext>,
 		gate: bool,
+		policy: SessionVerifyPolicy,
 	) -> Result<ResolvedSession, Status> {
 		match context.and_then(|context| context.session.as_ref()) {
 			Some(session) => {
 				let id = to_uuid(session)?;
 				if gate {
 					self.rpc()
-						.verify_caller_for_session(&id, self.caller.au.as_ref())
+						.verify_caller_for_session(&id, &self.caller, policy)
 						.await
 						.map_err(|err| to_status(&err))?;
 				}
@@ -1054,6 +1237,9 @@ impl GrpcService {
 				})
 			}
 			None => {
+				if policy.require_active && self.caller.expired() {
+					return Err(to_status(&session_expired()));
+				}
 				let id = Uuid::new_v4();
 				let mut session = self.caller.clone();
 				session.id = Some(id);
@@ -1089,7 +1275,9 @@ impl GrpcService {
 			Some(txn) => Some(to_uuid(txn)?),
 			None => None,
 		};
-		let session = self.resolve(context, method != Method::Attach).await?;
+		let session = self
+			.resolve(context, method != Method::Attach, SessionVerifyPolicy::for_method(method))
+			.await?;
 		// A transaction may only be used by the session that opened it. The
 		// map is process-wide, so without this the id alone would be enough
 		// for any caller to read, write, commit or cancel inside somebody
@@ -1144,7 +1332,7 @@ impl GrpcService {
 			warn!("Capabilities denied gRPC route request attempt, target: '{route}'");
 			return Err(Status::permission_denied(format!("Route {route} is not allowed")));
 		}
-		let resolved = self.resolve(context, true).await?;
+		let resolved = self.resolve(context, true, SessionVerifyPolicy::ACTIVE).await?;
 		let session = match self.rpc().get_session(&resolved.id).await {
 			Ok(lock) => lock.read().await.clone(),
 			Err(err) => {
@@ -1208,7 +1396,11 @@ impl SurrealDbService for GrpcService {
 			// caller can choose is one it can squat, or pre-create so that it
 			// already owns the session another client is later handed.
 			self.rpc()
-				.verify_caller_for_session(&id, self.caller.au.as_ref())
+				.verify_caller_for_session(
+					&id,
+					&self.caller,
+					SessionVerifyPolicy::for_method(Method::Attach),
+				)
 				.await
 				.map_err(|err| to_status(&err))?;
 			return Ok(Response::new(checked_response(rpc::AttachSessionResponse {
@@ -1505,7 +1697,8 @@ impl SurrealDbService for GrpcService {
 				"This server does not retain live query history to resume from",
 			));
 		}
-		let session = self.resolve(request.context.as_ref(), true).await?;
+		let session =
+			self.resolve(request.context.as_ref(), true, SessionVerifyPolicy::ACTIVE).await?;
 		// A subscription outlives the request that created it, so it cannot
 		// run on an ephemeral session -- there would be nothing left to own
 		// the live query once this request returned.
@@ -1711,7 +1904,7 @@ impl GrpcService {
 			Some(txn) => Some(to_uuid(txn)?),
 			None => None,
 		};
-		let session = self.resolve(context, true).await?;
+		let session = self.resolve(context, true, SessionVerifyPolicy::ACTIVE).await?;
 		if let Some(txn) = txn
 			&& !self.rpc().transaction_belongs_to(&txn, session.id)
 		{
@@ -3510,6 +3703,7 @@ fn import_failure_status(results: &[QueryResult]) -> Option<Status> {
 #[cfg(test)]
 mod tests {
 	use surrealdb_core::ctx::QueryDeadline;
+	use surrealdb_iam::Auth;
 	use surrealdb_rpc::capabilities::Capabilities;
 	use surrealdb_types::{AuthError, NotAllowedError, Object, SerializationError};
 
@@ -3594,7 +3788,7 @@ mod tests {
 
 		service
 			.rpc()
-			.verify_caller_for_session(&session_id, service.caller.au.as_ref())
+			.verify_caller_for_session(&session_id, &service.caller, SessionVerifyPolicy::ACTIVE)
 			.await
 			.expect("the caller that attached the session may use it");
 	}
@@ -3616,7 +3810,7 @@ mod tests {
 
 		let refused = service
 			.rpc()
-			.verify_caller_for_session(&session_id, service.caller.au.as_ref())
+			.verify_caller_for_session(&session_id, &service.caller, SessionVerifyPolicy::ACTIVE)
 			.await
 			.expect_err("a different principal must be refused");
 		assert!(refused.is_not_found(), "expected a not-found error, got {refused:?}");
@@ -5602,5 +5796,177 @@ mod tests {
 			blake3: blake3::hash(b"other").to_hex().to_string(),
 		};
 		assert!(verify_trailer(&wrong, 5, digest).is_err());
+	}
+
+	#[tokio::test]
+	async fn teardown_and_cancellation_succeed_during_kvs_outage_while_query_and_commit_fail_closed()
+	 {
+		use std::future::Future;
+		use std::sync::atomic::AtomicBool;
+
+		use surrealdb_cnf::ConfigMap;
+		use surrealdb_core::CommunityComposer;
+		use surrealdb_core::kvs::{TransactionBuilderFactory, TransactionBuilderParts};
+		use surrealdb_iam::{Actor, Level, Role};
+		use surrealdb_kvs::{
+			Error as KvsError, Metrics, Result as KvsResult, Transactable, TransactionBuilder,
+		};
+		use tokio_util::sync::CancellationToken;
+
+		struct FailOpenBuilder {
+			inner: Box<dyn TransactionBuilder>,
+			fail_open: Arc<AtomicBool>,
+		}
+
+		impl TransactionBuilder for FailOpenBuilder {
+			fn name(&self) -> &'static str {
+				self.inner.name()
+			}
+
+			fn new_transaction(
+				&self,
+				ty: TransactionType,
+			) -> Pin<Box<dyn Future<Output = KvsResult<(Box<dyn Transactable>, bool)>> + Send + '_>>
+			{
+				Box::pin(async move {
+					if self.fail_open.load(Ordering::SeqCst) {
+						return Err(KvsError::Datastore(
+							"surrealds: node 1 does not serve transactions: a recovery driver owns the log"
+								.to_owned(),
+						));
+					}
+					self.inner.new_transaction(ty).await
+				})
+			}
+
+			fn shutdown(&self) -> Pin<Box<dyn Future<Output = KvsResult<()>> + Send + '_>> {
+				self.inner.shutdown()
+			}
+
+			fn register_metrics(&self) -> Option<Metrics> {
+				self.inner.register_metrics()
+			}
+
+			fn collect_u64_metric(&self, metric: &str) -> Option<u64> {
+				self.inner.collect_u64_metric(metric)
+			}
+		}
+
+		struct FailOpenComposer(Arc<AtomicBool>);
+
+		impl TransactionBuilderFactory for FailOpenComposer {
+			type RouterState = ();
+
+			async fn new_transaction_builder(
+				&self,
+				path: &str,
+				canceller: CancellationToken,
+				config: ConfigMap,
+			) -> anyhow::Result<TransactionBuilderParts<Self::RouterState>> {
+				let parts =
+					CommunityComposer().new_transaction_builder(path, canceller, config).await?;
+				Ok(TransactionBuilderParts::without_router_state(Box::new(FailOpenBuilder {
+					inner: parts.builder,
+					fail_open: Arc::clone(&self.0),
+				})))
+			}
+
+			fn path_valid(&self, v: &str) -> anyhow::Result<String> {
+				CommunityComposer().path_valid(v)
+			}
+		}
+
+		let fail_open = Arc::new(AtomicBool::new(false));
+		let datastore = Datastore::builder()
+			.with_capabilities(Capabilities::all())
+			.build_with_factory_path("memory", FailOpenComposer(Arc::clone(&fail_open)))
+			.await
+			.expect("datastore");
+		let owner = Session::owner().with_ns("ns1").with_db("db1");
+		datastore
+			.execute(
+				"DEFINE NAMESPACE ns1; DEFINE DATABASE db1; DEFINE USER alice ON DATABASE PASSWORD 'secret-pass' ROLES OWNER;",
+				&owner,
+				None,
+			)
+			.await
+			.expect("seed user");
+
+		let service = GrpcService::new(Arc::new(RpcState::new(datastore)), Session::default());
+		let session_id = Uuid::new_v4();
+		service.rpc().attach(session_id).await.expect("attach");
+		{
+			let lock = service.rpc().get_session(&session_id).await.expect("session");
+			let mut sess = lock.write().await;
+			sess.au = Arc::new(Auth::new(Actor::new(
+				"alice".to_owned(),
+				vec![Role::Owner],
+				Level::Database("ns1".to_owned(), "db1".to_owned()),
+			)));
+			sess.ns = Some("ns1".to_owned());
+			sess.db = Some("db1".to_owned());
+		}
+
+		let txn_id = begin_txn(&service, session_id).await;
+		let ctx_with_txn = Some(rpc::RequestContext {
+			session: Some(proto::Uuid::from_uuid(session_id)),
+			transaction: Some(proto::Uuid::from_uuid(txn_id)),
+			timeout: None,
+		});
+		let ctx_only = Some(rpc::RequestContext {
+			session: Some(proto::Uuid::from_uuid(session_id)),
+			transaction: None,
+			timeout: None,
+		});
+
+		// Inject KVS outage: `Query` and `CommitTransaction` fail closed with `Unavailable`,
+		// while `CancelTransaction`, `Invalidate`, and `DetachSession` succeed cleanly.
+		fail_open.store(true, Ordering::SeqCst);
+
+		let query_err = match service
+			.query(Request::new(rpc::QueryRequest {
+				context: ctx_only.clone(),
+				query: "RETURN 1;".to_owned(),
+				variables: None,
+				max_batch_records: 0,
+				accepted_encodings: Vec::new(),
+			}))
+			.await
+		{
+			Ok(_) => panic!("Query must fail closed during KVS outage"),
+			Err(err) => err,
+		};
+		assert_eq!(query_err.code(), tonic::Code::Unavailable);
+		assert!(!query_err.message().contains("surrealds:"), "{query_err:?}");
+
+		let commit_err = service
+			.commit_transaction(Request::new(rpc::CommitTransactionRequest {
+				context: ctx_with_txn.clone(),
+			}))
+			.await
+			.expect_err("CommitTransaction must fail closed during KVS outage");
+		assert_eq!(commit_err.code(), tonic::Code::Unavailable);
+
+		service
+			.cancel_transaction(Request::new(rpc::CancelTransactionRequest {
+				context: ctx_with_txn,
+			}))
+			.await
+			.expect("CancelTransaction must succeed during KVS outage");
+
+		service
+			.invalidate(Request::new(rpc::InvalidateRequest {
+				context: ctx_only.clone(),
+			}))
+			.await
+			.expect("Invalidate must succeed during KVS outage");
+
+		service
+			.detach_session(Request::new(rpc::DetachSessionRequest {
+				context: ctx_only,
+			}))
+			.await
+			.expect("DetachSession must succeed during KVS outage");
+		assert!(!service.rpc().sessions.contains_key(&session_id));
 	}
 }
