@@ -505,8 +505,8 @@ async fn a_unique_violation_does_not_name_a_record_the_caller_may_not_read() {
 		id: Some("user:alice".to_string()),
 		..Claims::default()
 	};
-	let token = encode(&Header::default(), &claims, &EncodingKey::from_secret(secret.as_bytes()))
-		.expect("a token");
+	let key = EncodingKey::from_secret(secret.as_bytes()).expect("test key");
+	let token = encode(&Header::default(), &claims, &key).expect("a token");
 	let mut stream = connect(addr, "user:alice", &token).await;
 
 	let sql =

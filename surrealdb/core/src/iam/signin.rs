@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
 use chrono::Utc;
-use jsonwebtoken::{EncodingKey, Header, encode};
+use jsonwebtoken::{Header, encode};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use surrealdb_cnf::SERVER_NAME;
@@ -503,7 +503,7 @@ pub async fn db_user(
 	match verify_db_creds(kvs, &ns, &db, &user, &pass).await {
 		Ok(u) => {
 			// Create the authentication key
-			let key = EncodingKey::from_secret(u.code.as_ref());
+			let key = config(catalog::Algorithm::Hs512, &u.code)?;
 			// Create the authentication claim
 			let val = Claims {
 				iss: Some(SERVER_NAME.to_owned()),
@@ -594,7 +594,7 @@ pub async fn ns_user(
 	match verify_ns_creds(kvs, &ns, &user, &pass).await {
 		Ok(u) => {
 			// Create the authentication key
-			let key = EncodingKey::from_secret(u.code.as_ref());
+			let key = config(catalog::Algorithm::Hs512, &u.code)?;
 			// Create the authentication claim
 			let val = Claims {
 				iss: Some(SERVER_NAME.to_owned()),
@@ -652,7 +652,7 @@ pub async fn root_user(
 	match verify_root_creds(kvs, &user, &pass).await {
 		Ok(u) => {
 			// Create the authentication key
-			let key = EncodingKey::from_secret(u.code.as_ref());
+			let key = config(catalog::Algorithm::Hs512, &u.code)?;
 			// Create the authentication claim
 			let val = Claims {
 				iss: Some(SERVER_NAME.to_owned()),
@@ -2020,9 +2020,8 @@ dn/RsYEONbwQSjIfMPkvxF+8HQ==
 			// The issued token carries the configured audience
 			let mut val = Validation::new(Algorithm::HS512);
 			val.set_audience(&["surrealdb-test"]);
-			let token_data =
-				decode::<Claims>(token, &DecodingKey::from_secret("secret".as_ref()), &val)
-					.unwrap();
+			let key = DecodingKey::from_secret(b"secret").unwrap();
+			let token_data = decode::<Claims>(token, &key, &val).unwrap();
 			match token_data.claims.aud {
 				Some(Audience::Single(aud)) => assert_eq!(aud, "surrealdb-test"),
 				aud => panic!("Expected a single audience claim, got {aud:?}"),
@@ -2096,9 +2095,8 @@ dn/RsYEONbwQSjIfMPkvxF+8HQ==
 			// The issued token carries the configured audiences as an array
 			let mut val = Validation::new(Algorithm::HS512);
 			val.set_audience(&["aud1"]);
-			let token_data =
-				decode::<Claims>(token, &DecodingKey::from_secret("secret".as_ref()), &val)
-					.unwrap();
+			let key = DecodingKey::from_secret(b"secret").unwrap();
+			let token_data = decode::<Claims>(token, &key, &val).unwrap();
 			match token_data.claims.aud {
 				Some(Audience::Multiple(aud)) => {
 					assert_eq!(aud, vec!["aud1".to_string(), "aud2".to_string()])

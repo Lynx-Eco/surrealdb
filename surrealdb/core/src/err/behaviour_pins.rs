@@ -82,7 +82,7 @@ mod expired_token {
 
 	async fn verify_failure(claims: Claims) -> anyhow::Error {
 		let ds = datastore_with_jwt_access().await;
-		let key = EncodingKey::from_secret(SECRET.as_ref());
+		let key = EncodingKey::from_secret(SECRET.as_ref()).expect("test key");
 		let enc = encode(&HEADER, &claims, &key).unwrap();
 		let mut sess = Session::default();
 		token(&ds, &mut sess, &enc).await.expect_err("token should have been rejected")

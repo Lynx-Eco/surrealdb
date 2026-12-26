@@ -451,8 +451,8 @@ async fn function_record_is_edge_enforces_select_permissions_for_roleless_jwt() 
 				sub: Some("subject-1".to_owned()),
 				..Claims::default()
 			};
-			encode(&HEADER, &claims, &EncodingKey::from_secret(secret.as_bytes()))
-				.expect("encodes JWT")
+			let key = EncodingKey::from_secret(secret.as_bytes()).expect("test key");
+			encode(&HEADER, &claims, &key).expect("encodes JWT")
 		};
 
 	let auth_session = |jwt: String| {
