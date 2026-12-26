@@ -103,5 +103,13 @@ jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
 
+# jsonwebtoken 12 uses getrandom 0.4. Select its browser backend here so
+# core and the datastore also inherit it without pulling JS into WASI.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+getrandom_04 = { workspace = true, features = ["wasm_js"] }
+
+[package.metadata.cargo-machete]
+ignored = ["getrandom_04"]
+
 [lints]
 workspace = true

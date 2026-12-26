@@ -201,7 +201,7 @@ fn make_test_jwt(ns: &str, db: &str, ac: &str, sub: &str, secret: &str) -> Strin
 		id: Some(sub.to_string()),
 		..Claims::default()
 	};
-	let key = EncodingKey::from_secret(secret.as_bytes());
+	let key = EncodingKey::from_secret(secret.as_bytes()).expect("test key");
 	encode(&Header::default(), &claims, &key).expect("Failed to encode JWT")
 }
 
