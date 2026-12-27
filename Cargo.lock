@@ -2098,7 +2098,7 @@ dependencies = [
  "futures",
  "serde_json",
  "surrealdb",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "surrealism",
  "url",
 ]
@@ -7500,7 +7500,7 @@ dependencies = [
  "surrealdb-core",
  "surrealdb-rpc",
  "surrealdb-server",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "surrealism-runtime 0.8.5",
  "tempfile",
  "test-log",
@@ -7538,11 +7538,11 @@ dependencies = [
  "sigstore-sign",
  "sigstore-trust-root",
  "surrealdb",
- "surrealdb-common 4.1.5",
+ "surrealdb-common",
  "surrealdb-core",
  "surrealdb-expr",
  "surrealdb-rpc",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "surrealism-runtime 0.8.5",
  "surrealism-verify 0.8.5",
  "tar",
@@ -7593,7 +7593,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
- "surrealdb-cbor 4.1.5",
+ "surrealdb-cbor",
  "surrealdb-cnf",
  "surrealdb-engine-api",
  "surrealdb-engine-local",
@@ -7602,8 +7602,8 @@ dependencies = [
  "surrealdb-kvs",
  "surrealdb-protocol",
  "surrealdb-rpc",
- "surrealdb-types 4.1.5",
- "surrealdb-types-derive 4.1.5",
+ "surrealdb-types",
+ "surrealdb-types-derive",
  "temp-dir",
  "test-log",
  "tokio",
@@ -7638,13 +7638,13 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "storekey",
- "surrealdb-collections 4.1.5",
- "surrealdb-common 4.1.5",
+ "surrealdb-collections",
+ "surrealdb-common",
  "surrealdb-expr",
  "surrealdb-iam",
  "surrealdb-kvs",
  "surrealdb-strand",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "thiserror 2.0.21",
  "tracing",
  "uuid",
@@ -7658,22 +7658,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "surrealdb-cbor"
-version = "4.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "205787a1eff6801cec9abb9dae9b3697edf9e299044e513c0710320140edfaac"
-dependencies = [
- "half",
-]
-
-[[package]]
 name = "surrealdb-cnf"
 version = "4.1.5"
 dependencies = [
  "num-traits",
  "path-clean",
- "surrealdb-common 4.1.5",
- "surrealdb-parse-common 4.1.5",
+ "surrealdb-common",
+ "surrealdb-parse-common",
  "tracing",
 ]
 
@@ -7690,15 +7681,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "surrealdb-collections"
-version = "4.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e5646ab0ec8c59263dbf8496d4a9e220f143df4ca8943f7f43812e0578f9862"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "surrealdb-common"
 version = "4.1.5"
 dependencies = [
@@ -7709,28 +7691,8 @@ dependencies = [
  "parking_lot",
  "phf 0.14.0",
  "rust_decimal",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "sysinfo",
- "thiserror 2.0.21",
- "tokio",
- "unicase",
- "wasm-bindgen-futures",
- "wasmtimer",
-]
-
-[[package]]
-name = "surrealdb-common"
-version = "4.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec522b7a913af115196574602d8f7c0acf5cd9995b2f14cd418e59216464b11c"
-dependencies = [
- "chrono",
- "futures",
- "hashbrown 0.17.1",
- "parking_lot",
- "phf 0.14.0",
- "rust_decimal",
- "surrealdb-types 4.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror 2.0.21",
  "tokio",
  "unicase",
@@ -7801,10 +7763,10 @@ dependencies = [
  "storekey",
  "subtle",
  "surrealdb-catalog",
- "surrealdb-cbor 4.1.5",
+ "surrealdb-cbor",
  "surrealdb-cnf",
- "surrealdb-collections 4.1.5",
- "surrealdb-common 4.1.5",
+ "surrealdb-collections",
+ "surrealdb-common",
  "surrealdb-datastore",
  "surrealdb-expr",
  "surrealdb-gql",
@@ -7814,13 +7776,13 @@ dependencies = [
  "surrealdb-kvs-any",
  "surrealdb-mysql",
  "surrealdb-observe",
- "surrealdb-parse-common 4.1.5",
+ "surrealdb-parse-common",
  "surrealdb-pgsql",
  "surrealdb-rpc",
  "surrealdb-runtime",
  "surrealdb-sqlplan",
  "surrealdb-strand",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "surrealism-runtime 0.8.5",
  "surrealism-verify 0.8.5",
  "sysinfo",
@@ -7865,8 +7827,8 @@ dependencies = [
  "storekey",
  "surrealdb-catalog",
  "surrealdb-cnf",
- "surrealdb-collections 4.1.5",
- "surrealdb-common 4.1.5",
+ "surrealdb-collections",
+ "surrealdb-common",
  "surrealdb-expr",
  "surrealdb-iam",
  "surrealdb-keyspace-macro",
@@ -7874,7 +7836,7 @@ dependencies = [
  "surrealdb-kvs-any",
  "surrealdb-observe",
  "surrealdb-strand",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "temp-dir",
  "thiserror 2.0.21",
  "tokio",
@@ -7927,7 +7889,7 @@ dependencies = [
  "surrealdb-core",
  "surrealdb-datastore",
  "surrealdb-rpc",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "tokio",
  "tracing",
  "uuid",
@@ -7942,7 +7904,7 @@ dependencies = [
  "async-channel",
  "futures",
  "surrealdb-rpc",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "tokio",
  "uuid",
 ]
@@ -7963,7 +7925,7 @@ dependencies = [
  "surrealdb-iam",
  "surrealdb-kvs-surrealkv",
  "surrealdb-rpc",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "test-log",
  "tokio",
  "tokio-util",
@@ -8003,15 +7965,15 @@ dependencies = [
  "serial_test",
  "storekey",
  "surrealdb-cnf",
- "surrealdb-collections 4.1.5",
- "surrealdb-common 4.1.5",
+ "surrealdb-collections",
+ "surrealdb-common",
  "surrealdb-iam",
  "surrealdb-kvs",
- "surrealdb-parse-common 4.1.5",
+ "surrealdb-parse-common",
  "surrealdb-parser-next",
  "surrealdb-stored-derive",
  "surrealdb-strand",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -8028,9 +7990,9 @@ dependencies = [
  "phf 0.14.0",
  "rstest",
  "surrealdb-expr",
- "surrealdb-parse-common 4.1.5",
+ "surrealdb-parse-common",
  "surrealdb-strand",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "unicase",
 ]
 
@@ -8083,7 +8045,7 @@ dependencies = [
  "storekey",
  "surrealdb-catalog",
  "surrealdb-cnf",
- "surrealdb-common 4.1.5",
+ "surrealdb-common",
  "surrealdb-datastore",
  "surrealdb-diskann",
  "surrealdb-expr",
@@ -8092,7 +8054,7 @@ dependencies = [
  "surrealdb-observe",
  "surrealdb-runtime",
  "surrealdb-strand",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "temp-dir",
  "tempfile",
  "test-log",
@@ -8125,8 +8087,8 @@ dependencies = [
  "roaring",
  "rstest",
  "surrealdb-cnf",
- "surrealdb-common 4.1.5",
- "surrealdb-types 4.1.5",
+ "surrealdb-common",
+ "surrealdb-types",
  "thiserror 2.0.21",
  "tracing",
  "web-time",
@@ -8168,7 +8130,7 @@ dependencies = [
  "chrono",
  "parking_lot",
  "surrealdb-cnf",
- "surrealdb-common 4.1.5",
+ "surrealdb-common",
  "surrealdb-kvs",
  "surrealdb-kvs-test",
  "surrealkv",
@@ -8205,7 +8167,7 @@ dependencies = [
  "surrealdb-core",
  "surrealdb-iam",
  "surrealdb-rpc",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -8236,7 +8198,7 @@ dependencies = [
  "rustls-pki-types",
  "sha1",
  "sha2 0.10.9",
- "surrealdb-common 4.1.5",
+ "surrealdb-common",
  "surrealdb-core",
  "surrealdb-datastore",
  "surrealdb-iam",
@@ -8246,7 +8208,7 @@ dependencies = [
  "surrealdb-pgwire",
  "surrealdb-rpc",
  "surrealdb-sqlplan",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -8273,25 +8235,13 @@ version = "4.1.5"
 dependencies = [
  "surrealdb-iam",
  "surrealdb-rpc",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "uuid",
 ]
 
 [[package]]
 name = "surrealdb-parse-common"
 version = "4.1.5"
-dependencies = [
- "chrono",
- "logos",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "surrealdb-parse-common"
-version = "4.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e63bf66328253ecb3aa2095a1beecb104c93995ea455117862a3ac8937625016"
 dependencies = [
  "chrono",
  "logos",
@@ -8343,7 +8293,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "surrealdb-catalog",
- "surrealdb-common 4.1.5",
+ "surrealdb-common",
  "surrealdb-core",
  "surrealdb-datastore",
  "surrealdb-iam",
@@ -8352,7 +8302,7 @@ dependencies = [
  "surrealdb-pgwire",
  "surrealdb-rpc",
  "surrealdb-sqlplan",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -8369,7 +8319,7 @@ dependencies = [
  "chrono",
  "clap",
  "surrealdb",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "tokio",
  "tracing-perfetto",
  "tracing-subscriber",
@@ -8409,11 +8359,11 @@ dependencies = [
  "ipnet",
  "revision",
  "serde",
- "surrealdb-cbor 4.1.5",
+ "surrealdb-cbor",
  "surrealdb-cnf",
- "surrealdb-common 4.1.5",
+ "surrealdb-common",
  "surrealdb-iam",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "test-log",
  "thiserror 2.0.21",
  "tracing",
@@ -8450,10 +8400,10 @@ dependencies = [
  "sha2 0.10.9",
  "strsim",
  "surrealdb-cnf",
- "surrealdb-common 4.1.5",
+ "surrealdb-common",
  "surrealdb-expr",
  "surrealdb-strand",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "ulid",
  "url",
  "uuid",
@@ -8508,8 +8458,8 @@ dependencies = [
  "surrealdb",
  "surrealdb-catalog",
  "surrealdb-cnf",
- "surrealdb-collections 4.1.5",
- "surrealdb-common 4.1.5",
+ "surrealdb-collections",
+ "surrealdb-common",
  "surrealdb-core",
  "surrealdb-datastore",
  "surrealdb-iam",
@@ -8517,11 +8467,11 @@ dependencies = [
  "surrealdb-mcp",
  "surrealdb-mywire",
  "surrealdb-observe",
- "surrealdb-parse-common 4.1.5",
+ "surrealdb-parse-common",
  "surrealdb-pgwire",
  "surrealdb-protocol",
  "surrealdb-rpc",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "tempfile",
  "test-log",
  "thiserror 2.0.21",
@@ -8574,7 +8524,7 @@ dependencies = [
  "surrealdb-mysql",
  "surrealdb-pgsql",
  "surrealdb-strand",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -8588,9 +8538,9 @@ dependencies = [
  "chrono",
  "logos",
  "rust_decimal",
- "surrealdb-common 4.1.5",
- "surrealdb-parse-common 4.1.5",
- "surrealdb-types 4.1.5",
+ "surrealdb-common",
+ "surrealdb-parse-common",
+ "surrealdb-types",
  "uuid",
 ]
 
@@ -8646,11 +8596,11 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "surrealdb-cbor 4.1.5",
- "surrealdb-collections 4.1.5",
- "surrealdb-parse-common 4.1.5",
+ "surrealdb-cbor",
+ "surrealdb-collections",
+ "surrealdb-parse-common",
  "surrealdb-protocol",
- "surrealdb-types-derive 4.1.5",
+ "surrealdb-types-derive",
  "thiserror 2.0.21",
  "tracing",
  "ulid",
@@ -8659,56 +8609,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "surrealdb-types"
-version = "4.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3734fd11119773e31cd29c5258ac5bb8676bf0e7396ccff552935b330b8ee12"
-dependencies = [
- "anyhow",
- "bytes",
- "castaway",
- "chrono",
- "flatbuffers",
- "geo-types",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "half",
- "hex",
- "http",
- "num-bigint",
- "num-traits",
- "papaya",
- "rand 0.9.5",
- "regex-lite",
- "rust_decimal",
- "serde",
- "serde_json",
- "surrealdb-cbor 4.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "surrealdb-collections 4.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "surrealdb-parse-common 4.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "surrealdb-protocol",
- "surrealdb-types-derive 4.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "thiserror 2.0.21",
- "tracing",
- "ulid",
- "uuid",
-]
-
-[[package]]
 name = "surrealdb-types-derive"
 version = "4.1.5"
-dependencies = [
- "heck 0.5.0",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "surrealdb-types-derive"
-version = "4.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c13f7354b5a30967aa0e813824486143b7e5db201b4f7286fd170d8d07b86ff0"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -8737,7 +8639,7 @@ version = "0.7.2"
 dependencies = [
  "anyhow",
  "inventory",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "surrealism-macros",
  "surrealism-types 0.7.2",
  "wit-bindgen 0.51.0",
@@ -8770,8 +8672,8 @@ dependencies = [
  "semver",
  "serde",
  "sha2 0.10.9",
- "surrealdb-common 4.1.5",
- "surrealdb-types 4.1.5",
+ "surrealdb-common",
+ "surrealdb-types",
  "surrealism-types 0.7.2",
  "tar",
  "tempfile",
@@ -8809,8 +8711,8 @@ dependencies = [
  "semver",
  "serde",
  "sha2 0.10.9",
- "surrealdb-common 4.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "surrealdb-types 4.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "surrealdb-common",
+ "surrealdb-types",
  "surrealism-types 0.8.5",
  "tar",
  "tempfile",
@@ -8833,7 +8735,7 @@ name = "surrealism-types"
 version = "0.7.2"
 dependencies = [
  "anyhow",
- "surrealdb-types 4.1.5",
+ "surrealdb-types",
  "thiserror 2.0.21",
  "wasmtime",
 ]
@@ -8845,7 +8747,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dcacd0aa72ead9d8c1471a5c63e7e307c16543c37db129e23e91c40fecc71481"
 dependencies = [
  "anyhow",
- "surrealdb-types 4.1.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "surrealdb-types",
  "thiserror 2.0.21",
  "wasmtime",
 ]

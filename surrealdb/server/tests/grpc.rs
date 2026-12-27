@@ -1686,3 +1686,343 @@ async fn open_transactions_are_bounded_across_attached_sessions() {
 		.await
 		.expect("a detached session's slots are reusable");
 }
+
+/// Attached gRPC sessions enforce catalog `DEFINE USER` role downgrades,
+/// `REMOVE USER` revocation, session expiration, and transport-header auth
+/// refreshes (including tearing down stale `LIVE SELECT` subscriptions).
+#[tokio::test]
+async fn attached_sessions_enforce_user_revocation_role_downgrade_expiry_and_token_refresh() {
+	use surrealdb::opt::auth::Database;
+	use surrealdb_protocol::proto::rpc::v1::{
+		BeginTransactionRequest, CancelTransactionRequest, CommitTransactionRequest,
+		DetachSessionRequest, QueryRequest, SubscribeRequest, subscribe_request,
+		subscribe_response,
+	};
+	use tonic::metadata::MetadataValue;
+
+	let server = TestServer::start().await;
+	let admin = server.connect_as_root().await;
+
+	admin
+		.query(
+			"
+			DEFINE USER alice ON DATABASE PASSWORD 'alice-pass' ROLES OWNER DURATION FOR TOKEN 1h, FOR SESSION 1h;
+			DEFINE USER temp_user ON DATABASE PASSWORD 'temp-pass' ROLES VIEWER DURATION FOR TOKEN 1h, FOR SESSION 1s;
+			DEFINE TABLE watch SCHEMAFULL;
+			DEFINE FIELD v ON watch TYPE int;
+			",
+		)
+		.await
+		.expect("send")
+		.check()
+		.expect("setup schema and users");
+
+	// 1. Sign `alice` in over an attached gRPC session (anonymous transport headers) and open a
+	// subscription on `watch`.
+	let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", server.address))
+		.expect("endpoint")
+		.connect()
+		.await
+		.expect("channel");
+	let mut raw = SurrealDbServiceClient::new(channel);
+	let alice_sid = raw
+		.attach_session(AttachSessionRequest::default())
+		.await
+		.expect("attach")
+		.into_inner()
+		.session
+		.expect("session id");
+	let alice_ctx = Some(RequestContext {
+		session: Some(alice_sid),
+		..Default::default()
+	});
+	raw.signin(SigninRequest {
+		context: alice_ctx.clone(),
+		access_method: Some(AccessMethod {
+			method: Some(access_method::Method::User(UserCredentials {
+				namespace: "test".to_string(),
+				database: "test".to_string(),
+				username: "alice".to_string(),
+				password: "alice-pass".to_string(),
+				access: String::new(),
+			})),
+		}),
+	})
+	.await
+	.expect("alice signin");
+
+	let mut sub = raw
+		.subscribe(SubscribeRequest {
+			context: alice_ctx.clone(),
+			subscribe_to: Some(subscribe_request::SubscribeTo::Query(
+				surrealdb_protocol::proto::rpc::v1::LiveQueryRegistration {
+					query: "LIVE SELECT * FROM watch".to_string(),
+					variables: None,
+				},
+			)),
+			resume_from: None,
+		})
+		.await
+		.expect("subscribe")
+		.into_inner();
+	let first_frame = sub.message().await.expect("stream").expect("begin frame");
+	assert!(matches!(first_frame.frame, Some(subscribe_response::Frame::Begin(_))));
+
+	// Downgrade `alice` from OWNER to VIEWER via `DEFINE USER OVERWRITE`.
+	admin
+		.query("DEFINE USER OVERWRITE alice ON DATABASE PASSWORD 'alice-pass' ROLES VIEWER;")
+		.await
+		.expect("send")
+		.check()
+		.expect("downgrade alice");
+
+	// On the next call over the attached session, `alice`'s roles refresh to VIEWER (refusing
+	// Owner-only `DEFINE USER`) and her prior Owner LIVE subscription is terminated.
+	let alice_sdk = server.connect().await;
+	alice_sdk
+		.signin(Database {
+			namespace: "test".to_string(),
+			database: "test".to_string(),
+			username: "alice".to_string(),
+			password: "alice-pass".to_string(),
+		})
+		.await
+		.expect("sdk signin");
+
+	let mut q_stream = raw
+		.query(QueryRequest {
+			context: alice_ctx.clone(),
+			query: "DEFINE USER rogue ON DATABASE PASSWORD 'pw' ROLES OWNER;".to_string(),
+			variables: None,
+			max_batch_records: 0,
+			accepted_encodings: Vec::new(),
+		})
+		.await
+		.expect("query executes under refreshed viewer role")
+		.into_inner();
+	let mut saw_denied = false;
+	while let Some(frame) = q_stream.message().await.expect("frame") {
+		if let Some(surrealdb_protocol::proto::rpc::v1::query_response::Frame::Batch(batch)) =
+			frame.frame
+			&& batch.error.is_some()
+		{
+			saw_denied = true;
+		}
+	}
+	assert!(saw_denied, "downgraded catalog user must not retain Owner role on attached session");
+
+	let ended = tokio::time::timeout(Duration::from_secs(2), sub.message())
+		.await
+		.expect("role downgrade must terminate stale subscription")
+		.expect("clean stream frame");
+	assert!(
+		ended.is_none()
+			|| matches!(ended.and_then(|f| f.frame), Some(subscribe_response::Frame::End(_))),
+		"subscription must end when catalog user's role set changes"
+	);
+
+	// Remove `alice` via `REMOVE USER`: subsequent calls on the attached session fail with
+	// `PermissionDenied`, while `DetachSession` still cleans up.
+	admin
+		.query("REMOVE USER alice ON DATABASE;")
+		.await
+		.expect("send")
+		.check()
+		.expect("remove alice");
+	let removed_status = raw
+		.query(QueryRequest {
+			context: alice_ctx.clone(),
+			query: "RETURN 1;".to_string(),
+			variables: None,
+			max_batch_records: 0,
+			accepted_encodings: Vec::new(),
+		})
+		.await
+		.expect_err("removed catalog user must be rejected");
+	assert_eq!(removed_status.code(), tonic::Code::PermissionDenied);
+	raw.detach_session(DetachSessionRequest {
+		context: alice_ctx,
+	})
+	.await
+	.expect("detach after user removal must succeed");
+
+	// 2. Attached session with `DURATION FOR SESSION 1s` allows `CancelTransaction` after expiry,
+	//    rejects `CommitTransaction` / `Query`, and cleans up open transactions on rejection.
+	let temp_sid = raw
+		.attach_session(AttachSessionRequest::default())
+		.await
+		.expect("attach")
+		.into_inner()
+		.session
+		.expect("session id");
+	let temp_ctx = Some(RequestContext {
+		session: Some(temp_sid.clone()),
+		..Default::default()
+	});
+	raw.signin(SigninRequest {
+		context: temp_ctx.clone(),
+		access_method: Some(AccessMethod {
+			method: Some(access_method::Method::User(UserCredentials {
+				namespace: "test".to_string(),
+				database: "test".to_string(),
+				username: "temp_user".to_string(),
+				password: "temp-pass".to_string(),
+				access: String::new(),
+			})),
+		}),
+	})
+	.await
+	.expect("temp_user signin");
+	let txn_cancel = raw
+		.begin_transaction(BeginTransactionRequest {
+			context: temp_ctx.clone(),
+		})
+		.await
+		.expect("begin txn before expiry")
+		.into_inner()
+		.transaction
+		.expect("txn id");
+	let txn_commit = raw
+		.begin_transaction(BeginTransactionRequest {
+			context: temp_ctx.clone(),
+		})
+		.await
+		.expect("begin second txn before expiry")
+		.into_inner()
+		.transaction
+		.expect("second txn id");
+	tokio::time::sleep(Duration::from_millis(2200)).await;
+	raw.cancel_transaction(CancelTransactionRequest {
+		context: Some(RequestContext {
+			session: Some(temp_sid.clone()),
+			transaction: Some(txn_cancel),
+			..Default::default()
+		}),
+	})
+	.await
+	.expect("CancelTransaction must succeed on an expired session");
+	let commit_status = raw
+		.commit_transaction(CommitTransactionRequest {
+			context: Some(RequestContext {
+				session: Some(temp_sid.clone()),
+				transaction: Some(txn_commit.clone()),
+				..Default::default()
+			}),
+		})
+		.await
+		.expect_err("CommitTransaction must be rejected on an expired session");
+	assert_eq!(commit_status.code(), tonic::Code::PermissionDenied);
+	let post_cleanup_cancel = raw
+		.cancel_transaction(CancelTransactionRequest {
+			context: Some(RequestContext {
+				session: Some(temp_sid),
+				transaction: Some(txn_commit),
+				..Default::default()
+			}),
+		})
+		.await
+		.expect_err("expired rejection must have cleaned up open transactions");
+	assert_eq!(post_cleanup_cancel.code(), tonic::Code::InvalidArgument);
+	let exp_status = raw
+		.query(QueryRequest {
+			context: temp_ctx.clone(),
+			query: "RETURN 1;".to_string(),
+			variables: None,
+			max_batch_records: 0,
+			accepted_encodings: Vec::new(),
+		})
+		.await
+		.expect_err("expired attached session must reject query");
+	assert_eq!(exp_status.code(), tonic::Code::PermissionDenied);
+
+	// 3. Transport `Authorization: Bearer` header on an attached session propagates updated roles.
+	admin
+		.query(
+			"DEFINE USER header_user ON DATABASE PASSWORD 'hdr-pass' ROLES OWNER DURATION FOR TOKEN 1h, FOR SESSION 1h;",
+		)
+		.await
+		.expect("send")
+		.check()
+		.expect("define header_user");
+	let hdr_sid = raw
+		.attach_session(AttachSessionRequest::default())
+		.await
+		.expect("attach")
+		.into_inner()
+		.session
+		.expect("session id");
+	let hdr_ctx = Some(RequestContext {
+		session: Some(hdr_sid),
+		..Default::default()
+	});
+	let _initial_tokens = raw
+		.signin(SigninRequest {
+			context: hdr_ctx.clone(),
+			access_method: Some(AccessMethod {
+				method: Some(access_method::Method::User(UserCredentials {
+					namespace: "test".to_string(),
+					database: "test".to_string(),
+					username: "header_user".to_string(),
+					password: "hdr-pass".to_string(),
+					access: String::new(),
+				})),
+			}),
+		})
+		.await
+		.expect("header_user signin")
+		.into_inner()
+		.tokens
+		.expect("tokens");
+
+	admin
+		.query("DEFINE USER OVERWRITE header_user ON DATABASE PASSWORD 'hdr-pass' ROLES VIEWER DURATION FOR TOKEN 1h, FOR SESSION 1h;")
+		.await
+		.expect("send")
+		.check()
+		.expect("downgrade header_user");
+
+	// Mint a rotated token on an ephemeral request (`context: None`) carrying the downgraded
+	// `VIEWER` role while `hdr_ctx` still holds the cached `OWNER` role in memory.
+	let rotated_tokens = raw
+		.signin(SigninRequest {
+			context: None,
+			access_method: Some(AccessMethod {
+				method: Some(access_method::Method::User(UserCredentials {
+					namespace: "test".to_string(),
+					database: "test".to_string(),
+					username: "header_user".to_string(),
+					password: "hdr-pass".to_string(),
+					access: String::new(),
+				})),
+			}),
+		})
+		.await
+		.expect("rotated header_user signin")
+		.into_inner()
+		.tokens
+		.expect("rotated tokens");
+
+	let mut authed_req = tonic::Request::new(QueryRequest {
+		context: hdr_ctx,
+		query: "DEFINE USER rogue2 ON DATABASE PASSWORD 'pw' ROLES OWNER;".to_string(),
+		variables: None,
+		max_batch_records: 0,
+		accepted_encodings: Vec::new(),
+	});
+	authed_req.metadata_mut().insert(
+		"authorization",
+		MetadataValue::try_from(format!("Bearer {}", rotated_tokens.access))
+			.expect("bearer header"),
+	);
+	let mut hdr_stream = raw.query(authed_req).await.expect("query starts").into_inner();
+	let mut hdr_denied = false;
+	while let Some(frame) = hdr_stream.message().await.expect("frame") {
+		if let Some(surrealdb_protocol::proto::rpc::v1::query_response::Frame::Batch(batch)) =
+			frame.frame
+			&& batch.error.is_some()
+		{
+			hdr_denied = true;
+		}
+	}
+	assert!(hdr_denied, "transport Bearer header must propagate downgraded roles onto session");
+}

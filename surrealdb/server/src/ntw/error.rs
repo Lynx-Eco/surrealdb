@@ -30,6 +30,11 @@ pub enum Error {
 	#[error("There was a problem connecting with the storage engine")]
 	InvalidStorage,
 
+	#[error("The storage engine is temporarily unavailable")]
+	StorageUnavailable {
+		retryable: bool,
+	},
+
 	#[error(
 		"Tracked memory has been beyond SURREAL_MEMORY_THRESHOLD for {0}s, so every request is being refused"
 	)]
@@ -113,6 +118,28 @@ impl IntoResponse for Error {
 					description: Some("The database health check for this instance failed. There was an issue with the underlying storage engine.".to_string()),
 					information: Some(self.to_string()),
 				}.into_response(),
+			Error::StorageUnavailable {
+				retryable,
+			} => {
+				let description = if retryable {
+					"The storage engine cannot serve this request right now. Retry shortly."
+				} else {
+					"The storage engine could not settle this request."
+				};
+				let mut response = ErrorMessage {
+					code: StatusCode::SERVICE_UNAVAILABLE,
+					details: Some("Service unavailable".to_string()),
+					description: Some(description.to_string()),
+					information: Some(self.to_string()),
+				}.into_response();
+				if retryable {
+					response.headers_mut().insert(
+						http::header::RETRY_AFTER,
+						HeaderValue::from_static("1"),
+					);
+				}
+				response
+			}
 			Error::MemoryGuardEngaged(_) =>
 				ErrorMessage {
 					code: StatusCode::SERVICE_UNAVAILABLE,
