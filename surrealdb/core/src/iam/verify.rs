@@ -37,15 +37,10 @@ const NBF_LEEWAY_SECS: i64 = 60;
 /// Returns the decoding key as wel as the method by which to verify the key against
 fn decode_key(alg: catalog::Algorithm, key: &[u8]) -> Result<(DecodingKey, Validation)> {
 	let (dec, mut val) = match alg {
-		catalog::Algorithm::Hs256 => {
-			(DecodingKey::from_secret(key), Validation::new(jsonwebtoken::Algorithm::HS256))
-		}
-		catalog::Algorithm::Hs384 => {
-			(DecodingKey::from_secret(key), Validation::new(jsonwebtoken::Algorithm::HS384))
-		}
-		catalog::Algorithm::Hs512 => {
-			(DecodingKey::from_secret(key), Validation::new(jsonwebtoken::Algorithm::HS512))
-		}
+		catalog::Algorithm::Hs256 | catalog::Algorithm::Hs384 | catalog::Algorithm::Hs512 => (
+			DecodingKey::from_secret(key).map_err(AuthError::from)?,
+			Validation::new(crate::iam::algorithm_to_jwt_algorithm(alg)),
+		),
 		catalog::Algorithm::EdDSA => {
 			(DecodingKey::from_ed_pem(key)?, Validation::new(jsonwebtoken::Algorithm::EdDSA))
 		}
@@ -1967,7 +1962,7 @@ mod tests {
 		claims.roles = roles.clone().map(|roles| roles.into_iter().map(String::from).collect());
 
 		// Create the token
-		let key = EncodingKey::from_secret(key.as_ref());
+		let key = EncodingKey::from_secret(key.as_ref()).expect("test key");
 		let enc = encode(&HEADER, &claims, &key).unwrap();
 
 		// Authenticate with the token
@@ -2065,7 +2060,7 @@ mod tests {
 		};
 
 		// Create the token
-		let key = EncodingKey::from_secret("secret".as_ref());
+		let key = EncodingKey::from_secret("secret".as_ref()).expect("test key");
 		let enc = encode(&HEADER, &claims, &key).unwrap();
 
 		// Authenticate with the token
@@ -2137,7 +2132,7 @@ mod tests {
 		};
 
 		// Create the token
-		let key = EncodingKey::from_secret("secret".as_ref());
+		let key = EncodingKey::from_secret("secret".as_ref()).expect("test key");
 		let enc = encode(&HEADER, &claims, &key).unwrap();
 
 		// Authenticate with the token
@@ -2192,7 +2187,7 @@ mod tests {
 		};
 
 		// Create the token
-		let key = EncodingKey::from_secret(secret.as_ref());
+		let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 		let enc = encode(&HEADER, &claims, &key).unwrap();
 
 		// Authenticate with the token
@@ -2261,7 +2256,7 @@ mod tests {
 			claims.roles = roles.clone().map(|roles| roles.into_iter().map(String::from).collect());
 
 			// Create the token
-			let key = EncodingKey::from_secret(key.as_ref());
+			let key = EncodingKey::from_secret(key.as_ref()).expect("test key");
 			let enc = encode(&HEADER, &claims, &key).unwrap();
 
 			// Authenticate with the token
@@ -2302,7 +2297,7 @@ mod tests {
 		use std::collections::HashMap;
 
 		let secret = "jwt_secret";
-		let key = EncodingKey::from_secret(secret.as_ref());
+		let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 
 		let ds = Datastore::new("memory").await.unwrap();
 		let sess = Session::owner().with_ns("test").with_db("test");
@@ -2518,7 +2513,7 @@ mod tests {
 		};
 
 		// Sign the JWT with the same secret specified in the JWK
-		let key = EncodingKey::from_secret(secret.as_ref());
+		let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 		let claims = Claims {
 			iss: Some("surrealdb-test".to_string()),
 			iat: Some(Utc::now().timestamp()),
@@ -2570,7 +2565,7 @@ mod tests {
 			// Prepare the claims object
 			let claims = claims.clone();
 			// Create the token
-			let key = EncodingKey::from_secret("invalid".as_ref());
+			let key = EncodingKey::from_secret("invalid".as_ref()).expect("test key");
 			let enc = encode(&header_with_kid, &claims, &key).unwrap();
 			// Signin with the token
 			let mut sess = Session::default();
@@ -2700,7 +2695,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let key = EncodingKey::from_secret(secret.as_ref());
+		let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 		// Two tokens for the same access method differing only in subject and
 		// roles, exactly as two users of one method would be issued.
 		let sign = |subject: &str, roles: Vec<String>| {
@@ -2805,7 +2800,7 @@ mod tests {
 	#[tokio::test]
 	async fn test_token_nbf_leeway() {
 		let secret = "jwt_secret";
-		let key = EncodingKey::from_secret(secret.as_ref());
+		let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 		let ds = Datastore::new("memory").await.unwrap();
 		let sess = Session::owner().with_ns("test").with_db("test");
 		ds.execute(
@@ -2844,7 +2839,7 @@ mod tests {
 	#[tokio::test]
 	async fn test_expired_token() {
 		let secret = "jwt_secret";
-		let key = EncodingKey::from_secret(secret.as_ref());
+		let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 		let claims = Claims {
 			iss: Some("surrealdb-test".to_string()),
 			// Token was issued two hours ago and expired one hour ago
@@ -2967,7 +2962,7 @@ mod tests {
 		];
 
 		let secret = "secret";
-		let key = EncodingKey::from_secret(secret.as_ref());
+		let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 		let claims = Claims {
 			iat: Some(Utc::now().timestamp()),
 			nbf: Some(Utc::now().timestamp()),
@@ -3140,7 +3135,7 @@ mod tests {
 		// root-level statements (e.g. removing another namespace) when a
 		// token is presented.
 		let secret = "jwt_secret";
-		let key = EncodingKey::from_secret(secret.as_ref());
+		let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 		let root = Session::owner();
 
 		// Database-level JWT access attempting a root-level operation
@@ -3357,7 +3352,7 @@ mod tests {
 		// Test with an "id" claim
 		{
 			let secret = "jwt_secret";
-			let key = EncodingKey::from_secret(secret.as_ref());
+			let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 			let claims = Claims {
 				iss: Some("surrealdb-test".to_string()),
 				iat: Some(Utc::now().timestamp()),
@@ -3430,7 +3425,7 @@ mod tests {
 		// Test without an "id" claim
 		{
 			let secret = "jwt_secret";
-			let key = EncodingKey::from_secret(secret.as_ref());
+			let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 
 			let ds = Datastore::new("memory").await.unwrap();
 			let sess = Session::owner().with_ns("test").with_db("test");
@@ -3511,7 +3506,7 @@ mod tests {
 		// Test being able to fail authentication
 		{
 			let secret = "jwt_secret";
-			let key = EncodingKey::from_secret(secret.as_ref());
+			let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 			let claims = Claims {
 				iss: Some("surrealdb-test".to_string()),
 				iat: Some(Utc::now().timestamp()),
@@ -3569,7 +3564,7 @@ mod tests {
 		// Test AUTHENTICATE clause not returning a value
 		{
 			let secret = "jwt_secret";
-			let key = EncodingKey::from_secret(secret.as_ref());
+			let key = EncodingKey::from_secret(secret.as_ref()).expect("test key");
 			let claims = Claims {
 				iss: Some("surrealdb-test".to_string()),
 				iat: Some(Utc::now().timestamp()),
@@ -3664,7 +3659,8 @@ mod context_clause_tests {
 	use crate::iam::token::HEADER;
 
 	fn signed(secret: &str, claims: &Claims) -> String {
-		encode(&HEADER, claims, &EncodingKey::from_secret(secret.as_ref())).unwrap()
+		let key = EncodingKey::from_secret(secret.as_bytes()).unwrap();
+		encode(&HEADER, claims, &key).unwrap()
 	}
 
 	fn base_claims() -> Claims {
@@ -4115,7 +4111,7 @@ dn/RsYEONbwQSjIfMPkvxF+8HQ==
 			r.result.expect("define access statement succeeds");
 		}
 
-		let key = EncodingKey::from_secret(secret.as_bytes());
+		let key = EncodingKey::from_secret(secret.as_bytes()).expect("test key");
 		let header = json!({
 			"alg": "HS256",
 			"typ": "JWT",
@@ -4326,7 +4322,7 @@ dn/RsYEONbwQSjIfMPkvxF+8HQ==
 		rsa_jwk.common.key_id = Some("clerk-key-1".to_string());
 
 		// Include an unrelated unknown-kty key alongside the RSA key to verify
-		// jsonwebtoken 11's lenient JwkSet deserialization plus strict rejection
+		// jsonwebtoken's lenient JwkSet deserialization plus strict rejection
 		// if a token actually selects the unsupported key.
 		let jwks_body = json!({
 			"keys": [

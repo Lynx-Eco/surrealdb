@@ -10,9 +10,10 @@ use crate::iam::Error as AuthError;
 
 pub(crate) fn config(alg: catalog::Algorithm, key: &str) -> Result<EncodingKey> {
 	match alg {
-		catalog::Algorithm::Hs256 => Ok(EncodingKey::from_secret(key.as_ref())),
-		catalog::Algorithm::Hs384 => Ok(EncodingKey::from_secret(key.as_ref())),
-		catalog::Algorithm::Hs512 => Ok(EncodingKey::from_secret(key.as_ref())),
+		catalog::Algorithm::Hs256 | catalog::Algorithm::Hs384 | catalog::Algorithm::Hs512 => {
+			Ok(EncodingKey::from_secret(key.as_bytes())
+				.map_err(|_| AuthError::TokenMakingFailed)?)
+		}
 		catalog::Algorithm::EdDSA => Ok(EncodingKey::from_ed_pem(key.as_ref())?),
 		catalog::Algorithm::Es256 => Ok(EncodingKey::from_ec_pem(key.as_ref())?),
 		catalog::Algorithm::Es384 => Ok(EncodingKey::from_ec_pem(key.as_ref())?),

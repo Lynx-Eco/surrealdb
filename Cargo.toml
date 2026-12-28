@@ -199,6 +199,7 @@ geo-types = "0.7.20"
 getrandom = "0.3.4"
 # `geo` reaches `rand 0.8`, which needs getrandom 0.2 rather than the 0.3 above.
 getrandom_02 = { version = "0.2.17", package = "getrandom" }
+getrandom_04 = { version = "0.4", package = "getrandom" }
 hashbrown = "0.17.1"
 hex = "0.4.3"
 hmac = "0.12"
@@ -218,7 +219,7 @@ jemallocator = { version = "0.7.0", package = "tikv-jemallocator" }
 jemalloc-sys = { version = "0.7.1", package = "tikv-jemalloc-sys" }
 icu_normalizer = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
 icu_properties = { version = "2.3.0", default-features = false, features = ["compiled_data"] }
-jsonwebtoken = { version = "11.1.0", default-features = false, features = ["use_pem"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem"] }
 js-sys = { version = "0.3.106", default-features = false }
 logos = "0.16.1" # TODO: pin version
 md-5 = "0.10.6"
