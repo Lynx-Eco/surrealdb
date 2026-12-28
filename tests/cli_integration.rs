@@ -1242,7 +1242,7 @@ mod cli_integration {
 		let exp = (Utc::now() + ChronoDuration::days(1)).timestamp();
 		let key = "secret";
 		let header = Header::new(Algorithm::HS512);
-		let key_enc = EncodingKey::from_secret(key.as_ref());
+		let key_enc = EncodingKey::from_secret(key.as_ref()).expect("test key");
 		#[derive(Debug, Serialize, Deserialize)]
 		struct Claims {
 			exp: Option<i64>,
